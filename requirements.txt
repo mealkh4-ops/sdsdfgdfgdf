@@ -8,3 +8,4 @@ instaloader
 pyrate-limiter
 psycopg2-binary
 Pillow
+aiosplus
