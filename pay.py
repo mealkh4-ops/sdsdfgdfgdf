@@ -12,7 +12,7 @@ from aiosplus import Bot
 from aiosplus.types import InputMediaPhoto, InputFile
 
 # ================== تنظیمات ==================
-BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "YOUR_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:yipKJ63RVUnJ-N3sMLtsx3w7o_K7Dz0uVv8")
 API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 
 bot = Bot(token=BOT_TOKEN)
