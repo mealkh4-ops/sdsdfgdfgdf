@@ -1,4 +1,4 @@
-کimport os
+import os
 import tempfile
 import asyncio
 from PIL import Image
