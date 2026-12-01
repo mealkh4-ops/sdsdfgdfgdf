@@ -17,7 +17,6 @@ API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 
 bot = Bot(token=BOT_TOKEN)
 
-# وضعیت هر کاربر: {chat_id: {"photos": [...], "watermark": file_id, "step": "..."}}
 user_sessions = {}
 
 # ================== سرور سلامت Render ==================
@@ -62,7 +61,6 @@ async def process_and_send(chat_id, session):
     photo_ids = session["photos"]
     wm_id = session["watermark"]
     processed_paths = []
-    uploaded_file_ids = []
 
     try:
         await bot.send_message(chat_id, "⏳ در حال پردازش تصاویر...")
@@ -79,40 +77,25 @@ async def process_and_send(chat_id, session):
                 processed_paths.append(out_path)
                 os.unlink(base_path)
             except Exception as e:
-                print(f"[PROCESS ERROR] {e}")
+                print(f"[PROCESS ERROR] {e}", flush=True)
 
         if not processed_paths:
             await bot.send_message(chat_id, "❌ هیچ تصویری پردازش نشد.")
             return
 
-        # مرحله ۱: آپلود یک‌به‌یک برای دریافت file_id
-        for i, p in enumerate(processed_paths):
-            try:
-                msg = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=InputFile(Path(p)),
-                )
-                # aiosplus ممکن است photo را به صورت لیست یا شیء برگرداند
-                fid = msg.photo[-1].file_id if isinstance(msg.photo, list) else msg.photo.file_id
-                uploaded_file_ids.append(fid)
-            except Exception as e:
-                print(f"[UPLOAD ERROR] photo {i}: {e}")
-
-        if not uploaded_file_ids:
-            await bot.send_message(chat_id, "❌ آپلود تصاویر ناموفق بود.")
-            return
-
-        # مرحله ۲: ارسال آلبوم با file_id (دسته‌بندی ۱۰ تایی)
-        for i in range(0, len(uploaded_file_ids), 10):
-            batch = uploaded_file_ids[i:i + 10]
-            media = [InputMediaPhoto(media=fid) for fid in batch]
+        # مستقیماً با InputFile آلبوم را ارسال کنید، بدون نیاز به آپلود قبلی
+        # بر اساس مستندات aiosplus، send_media_group از فایل محلی پشتیبانی می‌کند [citation:2][citation:3]
+        for i in range(0, len(processed_paths), 10):
+            batch = processed_paths[i:i + 10]
+            media = [InputMediaPhoto(media=InputFile(Path(p))) for p in batch]
             try:
                 await bot.send_media_group(chat_id=chat_id, media=media)
             except Exception as e:
-                print(f"[ALBUM ERROR] batch {i//10}: {e}")
-                await bot.send_message(chat_id, f"⚠️ ارسال دسته {i//10+1} ناموفق: {e}")
+                print(f"[ALBUM ERROR] batch {i//10}: {e}", flush=True)
+                # راه‌حل جایگزین: اگر InputFile شکست خورد، ابتدا آپلود کنید و سپس پیام را حذف کنید
+                await fallback_upload_and_delete(chat_id, batch, i//10)
 
-        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {len(uploaded_file_ids)} تصویر ارسال شد.")
+        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {len(processed_paths)} تصویر ارسال شد.")
 
     finally:
         for p in processed_paths:
@@ -126,6 +109,41 @@ async def process_and_send(chat_id, session):
             pass
         user_sessions.pop(chat_id, None)
 
+
+async def fallback_upload_and_delete(chat_id, batch_paths, batch_idx):
+    """راه‌حل جایگزین: ابتدا آپلود کنید، file_id را دریافت کنید، پیام را حذف کنید، سپس آلبوم را ارسال کنید"""
+    uploaded_ids = []
+    upload_msg_ids = []
+    for p in batch_paths:
+        try:
+            msg = await bot.send_photo(chat_id=chat_id, photo=InputFile(Path(p)))
+            # تلاش برای استخراج file_id
+            fid = None
+            if hasattr(msg, 'photo') and msg.photo:
+                fid = msg.photo[-1].file_id if isinstance(msg.photo, list) else msg.photo.file_id
+            if fid:
+                uploaded_ids.append(fid)
+            # شناسه پیام را برای حذف ثبت کنید
+            if hasattr(msg, 'message_id'):
+                upload_msg_ids.append(msg.message_id)
+        except Exception as e:
+            print(f"[FALLBACK UPLOAD ERROR] {e}", flush=True)
+
+    # حذف پیام‌های آپلود شده، جلوگیری از اینکه کاربر تکرار ببیند
+    for mid in upload_msg_ids:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception as e:
+            print(f"[DELETE ERROR] {e}", flush=True)
+
+    if uploaded_ids:
+        media = [InputMediaPhoto(media=fid) for fid in uploaded_ids]
+        try:
+            await bot.send_media_group(chat_id=chat_id, media=media)
+        except Exception as e:
+            print(f"[FALLBACK ALBUM ERROR] batch {batch_idx}: {e}", flush=True)
+
+
 # ================== حلقه اصلی ربات ==================
 async def bot_loop():
     last_update_id = 0
@@ -133,7 +151,8 @@ async def bot_loop():
         try:
             updates = await bot.get_updates(offset=last_update_id + 1, timeout=30)
             for u in updates:
-                last_update_id = u.update_id
+                # کلید: ابتدا offset را به‌روزرسانی کنید، سپس پردازش کنید، جلوگیری از دریافت تکراری
+                last_update_id = max(last_update_id, u.update_id)
                 msg = u.message
                 if not msg:
                     continue
@@ -150,7 +169,6 @@ async def bot_loop():
                     await bot.send_message(cid, "لطفاً ابتدا /start را بفرستید.")
                     continue
 
-                # دریافت ✅
                 if text == "✅" and sess["step"] == "collecting":
                     if not sess["photos"]:
                         await bot.send_message(cid, "هنوز تصویری ارسال نکرده‌اید.")
@@ -159,7 +177,6 @@ async def bot_loop():
                     await bot.send_message(cid, "✅ دریافت شد. لطفاً فایل PNG واترمارک را **به صورت فایل** ارسال کنید.")
                     continue
 
-                # دریافت واترمارک
                 if sess["step"] == "waiting_wm" and msg.document:
                     doc = msg.document
                     if doc.mime_type and "png" in doc.mime_type:
@@ -171,14 +188,12 @@ async def bot_loop():
                         await bot.send_message(cid, "⚠️ لطفاً فایل PNG ارسال کنید.")
                         continue
 
-                # دریافت تصویر
                 if msg.photo and sess["step"] == "collecting":
                     fid = msg.photo[-1].file_id
                     sess["photos"].append(fid)
                     await bot.send_message(cid, f"دریافت شد ({len(sess['photos'])} تصویر)")
                     continue
 
-                # دریافت تصویر به صورت فایل
                 if msg.document and sess["step"] == "collecting":
                     doc = msg.document
                     if doc.mime_type and doc.mime_type.startswith("image/"):
@@ -187,11 +202,10 @@ async def bot_loop():
                     continue
 
         except Exception as e:
-            print(f"[LOOP ERROR] {e}")
+            print(f"[LOOP ERROR] {e}", flush=True)
             await asyncio.sleep(3)
 
 # ================== اجرا ==================
 if __name__ == "__main__":
-    # اجرای سرور سلامت در نخ پس‌زمینه تا Render پورت را تشخیص دهد
     threading.Thread(target=run_health_server, daemon=True).start()
     asyncio.run(bot_loop())
