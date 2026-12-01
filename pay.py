@@ -36,12 +36,13 @@ def run_health_server():
 def apply_filters(img: Image.Image) -> Image.Image:
     """کنتراست ۱۰٪، اشباع رنگ ۱۵٪، روشنایی ۱۰٪ افزایش"""
     # کنتراست +۱۰٪
-    img = ImageEnhance.Contrast(img).enhance(1.09)
+    img = ImageEnhance.Contrast(img).enhance(1.10)
     # اشباع رنگ +۱۵٪
     img = ImageEnhance.Color(img).enhance(1.16)
     # روشنایی +۱۰٪
-    img = ImageEnhance.Brightness(img).enhance(1.18)
+    img = ImageEnhance.Brightness(img).enhance(1.25)
     return img
+
 
 # ================== پردازش تصویر ==================
 def process_image(base_path, wm_path, out_path, apply_filter: bool):
