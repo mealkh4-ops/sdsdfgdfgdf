@@ -9,7 +9,7 @@ from flask import Flask
 import aiohttp
 
 from aiosplus import Bot
-from aiosplus.types import InputMediaPhoto, InputFile
+from aiosplus.types import InputFile
 
 # ================== تنظیمات ==================
 BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:2bjTQBxz0WnVon7ccZIyCV4RdEQL00y-FHI")
@@ -56,13 +56,11 @@ async def download_file(file_id, save_path):
             with open(save_path, "wb") as f:
                 f.write(await resp.read())
 
-# ================== پردازش و ارسال گروهی ==================
+# ================== پردازش و ارسال ==================
 async def process_and_send(chat_id, session):
     photo_ids = session["photos"]
     wm_id = session["watermark"]
     processed_paths = []
-    uploaded_file_ids = []
-    upload_msg_ids = []
 
     try:
         await bot.send_message(chat_id, "⏳ در حال پردازش تصاویر...")
@@ -85,47 +83,19 @@ async def process_and_send(chat_id, session):
             await bot.send_message(chat_id, "❌ هیچ تصویری پردازش نشد.")
             return
 
-        # مرحله ۱: آپلود یک‌به‌یک برای دریافت file_id (send_photo از فایل محلی پشتیبانی می‌کند [citation:4])
+        # ارسال یکی‌یکی، بدون آلبوم. send_photo به طور واضح از InputFile(Path(...)) پشتیبانی می‌کند [citation:2]
+        sent_count = 0
         for i, p in enumerate(processed_paths):
             try:
-                msg = await bot.send_photo(
+                await bot.send_photo(
                     chat_id=chat_id,
                     photo=InputFile(Path(p)),
                 )
-                fid = None
-                if hasattr(msg, 'photo') and msg.photo:
-                    fid = msg.photo[-1].file_id if isinstance(msg.photo, list) else msg.photo.file_id
-                if fid:
-                    uploaded_file_ids.append(fid)
-                    if hasattr(msg, 'message_id'):
-                        upload_msg_ids.append(msg.message_id)
-                else:
-                    print(f"[UPLOAD ERROR] photo {i}: cannot extract file_id from {msg}", flush=True)
+                sent_count += 1
             except Exception as e:
-                print(f"[UPLOAD ERROR] photo {i}: {e}", flush=True)
+                print(f"[SEND PHOTO ERROR] photo {i}: {e}", flush=True)
 
-        # حذف پیام‌های آپلود شده، جلوگیری از نمایش تکراری توسط کاربر
-        for mid in upload_msg_ids:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=mid)
-            except Exception as e:
-                print(f"[DELETE ERROR] {e}", flush=True)
-
-        if not uploaded_file_ids:
-            await bot.send_message(chat_id, "❌ آپلود تصاویر ناموفق بود.")
-            return
-
-        # مرحله ۲: ارسال آلبوم با file_id (دسته‌بندی ۱۰ تایی)
-        for i in range(0, len(uploaded_file_ids), 10):
-            batch = uploaded_file_ids[i:i + 10]
-            media = [InputMediaPhoto(media=fid) for fid in batch]
-            try:
-                await bot.send_media_group(chat_id=chat_id, media=media)
-            except Exception as e:
-                print(f"[ALBUM ERROR] batch {i//10}: {e}", flush=True)
-                await bot.send_message(chat_id, f"⚠️ ارسال دسته {i//10+1} ناموفق: {e}")
-
-        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {len(uploaded_file_ids)} تصویر ارسال شد.")
+        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {sent_count} تصویر ارسال شد.")
 
     finally:
         for p in processed_paths:
