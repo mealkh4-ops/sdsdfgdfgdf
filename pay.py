@@ -1,153 +1,166 @@
-import os
+کimport os
 import tempfile
+import asyncio
 from PIL import Image
-from radvinsplus import Bot, Filters
+from aiosplus import Bot
+from aiosplus.types import InputMediaPhoto
+import aiohttp
 
-# ================== تنظیمات ==================
 BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:yipKJ63RVUnJ-N3sMLtsx3w7o_K7Dz0uVv8")
-bot = Bot(BOT_TOKEN)
+bot = Bot(token=BOT_TOKEN)
 
-# وضعیت هر کاربر: {chat_id: {"photos": [file_id, ...], "watermark": file_id|None}}
+# {chat_id: {"photos": [file_id...], "watermark": file_id|None, "step": "collecting"|"waiting_wm"|"processing"}}
 user_sessions = {}
 
-# ================== توابع پردازش تصویر ==================
 def apply_watermark(base_path, wm_path, out_path):
-    """واترمارک PNG را در پایین وسط تصویر پایه قرار می‌دهد و به صورت خودکار مقیاس‌بندی می‌کند"""
     base = Image.open(base_path).convert("RGBA")
     wm = Image.open(wm_path).convert("RGBA")
-
-    # عرض واترمارک = 12% عرض تصویر پایه
     target_w = int(base.width * 0.12)
     ratio = target_w / wm.width
     wm = wm.resize((target_w, int(wm.height * ratio)), Image.Resampling.LANCZOS)
-
-    # موقعیت: پایین وسط، فاصله 3% از لبه پایین
     x = (base.width - wm.width) // 2
     y = base.height - wm.height - int(base.height * 0.03)
-
     base.alpha_composite(wm, (x, y))
-    base.convert("RGB").save(out_path, quality=95)
+    base.convert("RGB").save(out_path, quality=92)
 
-# ================== دانلود فایل (از طریق getFile و مسیر فایل) ==================
-# radvinsplus جزئیات پیاده‌سازی دانلود را مشخص نکرده است، در زیر یک تابع مرجع بر اساس قالب استاندارد Bot API ارائه شده
-# در عمل باید از متدهای دانلود ارائه شده توسط کتابخانه استفاده کنید یا مستقیماً درخواست HTTP ارسال کنید
-import requests
+async def download_file(file_id, save_path):
+    async with aiohttp.ClientSession() as session:
+        url = f"https://api.splus.ir/bot{BOT_TOKEN}/getFile"
+        async with session.post(url, json={"file_id": file_id}) as resp:
+            data = await resp.json()
+        if not data.get("ok"):
+            raise Exception(f"getFile failed: {data}")
+        file_path = data["result"]["file_path"]
+        async with session.get(f"https://api.splus.ir/file/bot{BOT_TOKEN}/{file_path}") as resp:
+            with open(save_path, "wb") as f:
+                f.write(await resp.read())
 
-def download_file(file_id, save_path):
-    # دریافت file_path (نیاز به پیاده‌سازی بر اساس متد کتابخانه یا درخواست مستقیم)
-    resp = requests.post(f"https://api.splus.ir/bot{BOT_TOKEN}/getFile", json={"file_id": file_id})
-    data = resp.json()
-    if not data.get("ok"):
-        raise Exception(f"getFile failed: {data}")
-    file_path = data["result"]["file_path"]
-    # دانلود فایل
-    file_resp = requests.get(f"https://api.splus.ir/file/bot{BOT_TOKEN}/{file_path}")
-    with open(save_path, "wb") as f:
-        f.write(file_resp.content)
-
-# ================== منطق اصلی ربات ==================
-@bot.command("start")
-def start(ctx):
-    user_sessions[ctx.chat_id] = {"photos": [], "watermark": None}
-    ctx.reply("📸 لطفاً تصاویری که نیاز به واترمارک دارند را ارسال کنید.\n"
-              "پس از تکمیل ارسال، ✅ را ارسال کنید.")
-
-@bot.on_message(filters=Filters.photo)
-def on_photo(ctx):
-    session = user_sessions.get(ctx.chat_id)
-    if session is None:
-        ctx.reply("لطفاً ابتدا /start را ارسال کنید")
-        return
-    # دریافت file_id تصویر با بالاترین وضوح
-    file_id = ctx.message.photo[-1].file_id
-    session["photos"].append(file_id)
-    ctx.reply(f"دریافت شد ({len(session['photos'])} تصویر)")
-
-@bot.on_message(filters=Filters.text)
-def on_text(ctx):
-    text = ctx.text.strip()
-    session = user_sessions.get(ctx.chat_id)
-    if session is None:
-        ctx.reply("لطفاً ابتدا /start را ارسال کنید")
-        return
-
-    # مرحله 1: دریافت ✅، درخواست واترمارک
-    if text == "✅" and session["watermark"] is None:
-        if not session["photos"]:
-            ctx.reply("هنوز تصویری دریافت نکرده‌اید، لطفاً ابتدا تصاویر را ارسال کنید.")
-            return
-        ctx.reply("✅ دریافت شد. لطفاً فایل PNG واترمارک را ارسال کنید (لطفاً به صورت فایل ارسال کنید تا کیفیت حفظ شود).")
-        return
-
-    # مرحله 2: دریافت واترمارک و شروع پردازش
-    if session["watermark"] is None:
-        # بررسی اینکه آیا فایل PNG ارسال شده است
-        if hasattr(ctx.message, "document") and ctx.message.document:
-            doc = ctx.message.document
-            if doc.mime_type and "png" in doc.mime_type:
-                session["watermark"] = doc.file_id
-                ctx.reply("⏳ واترمارک دریافت شد، در حال پردازش تصاویر...")
-                process_and_send(ctx.chat_id, session)
-                return
-        ctx.reply("لطفاً فایل PNG واترمارک را ارسال کنید، یا ابتدا ✅ را ارسال کنید.")
-        return
-
-def process_and_send(chat_id, session):
-    """دانلود، افزودن واترمارک، ارسال گروهی"""
+async def process_and_send(chat_id, session):
     photo_ids = session["photos"]
     wm_id = session["watermark"]
-    total = len(photo_ids)
-    processed = []
+    processed_paths = []
+    uploaded_file_ids = []
 
     try:
-        # دانلود واترمارک
+        await bot.send_message(chat_id, "⏳ در حال پردازش تصاویر، لطفاً صبر کنید...")
+
         wm_path = tempfile.mktemp(suffix=".png")
-        download_file(wm_id, wm_path)
+        await download_file(wm_id, wm_path)
 
-        for i, pid in enumerate(photo_ids):
+        for pid in photo_ids:
             try:
-                # دانلود تصویر اصلی
                 base_path = tempfile.mktemp(suffix=".jpg")
-                download_file(pid, base_path)
-
-                # افزودن واترمارک
+                await download_file(pid, base_path)
                 out_path = tempfile.mktemp(suffix=".jpg")
                 apply_watermark(base_path, wm_path, out_path)
-                processed.append(out_path)
-
-                # پاکسازی فایل موقت تصویر اصلی
+                processed_paths.append(out_path)
                 os.unlink(base_path)
             except Exception as e:
-                print(f"[PROCESS ERROR] photo {i}: {e}")
-                continue
+                print(f"[PROCESS ERROR] {e}")
 
-        if not processed:
-            bot.send_message(chat_id, "❌ همه تصاویر پردازش نشدند، لطفاً دوباره تلاش کنید.")
+        if not processed_paths:
+            await bot.send_message(chat_id, "❌ هیچ تصویری با موفقیت پردازش نشد.")
             return
 
-        # ارسال گروهی، حداکثر 10 تصویر در هر گروه (محدودیت Bot API)
-        for i in range(0, len(processed), 10):
-            batch = processed[i:i+10]
-            # توجه: نام متد و فرمت پارامترهای radvinsplus باید بر اساس مستندات رسمی تأیید شود
-            # در زیر با مراجعه به قالب استاندارد Bot API نوشته شده است
-            media = [{"type": "photo", "media": open(p, "rb")} for p in batch]
+        # مرحله اول: آپلود یک به یک برای دریافت file_id
+        for i, p in enumerate(processed_paths):
             try:
-                # ⚠️ اینجا نیاز به تأیید نام متد radvinsplus دارد
-                bot.send_media_group(chat_id, media)
+                with open(p, "rb") as f:
+                    msg = await bot.send_photo(chat_id=chat_id, photo=f)
+                fid = msg.photo[-1].file_id
+                uploaded_file_ids.append(fid)
             except Exception as e:
-                print(f"[SEND ERROR] {e}")
-                bot.send_message(chat_id, f"خطا در ارسال گروه {i//10+1}: {e}")
+                print(f"[UPLOAD ERROR] photo {i}: {e}")
 
-        bot.send_message(chat_id, f"✅ پردازش کامل شد، مجموعاً {len(processed)} تصویر ارسال شد.")
+        if not uploaded_file_ids:
+            await bot.send_message(chat_id, "❌ آپلود تصاویر ناموفق بود.")
+            return
+
+        # مرحله دوم: ارسال آلبوم با دسته‌بندی ۱۰ تایی (فقط file_id)
+        for i in range(0, len(uploaded_file_ids), 10):
+            batch = uploaded_file_ids[i:i + 10]
+            media = [InputMediaPhoto(media=fid) for fid in batch]
+            try:
+                await bot.send_media_group(chat_id=chat_id, media=media)
+            except Exception as e:
+                print(f"[ALBUM ERROR] batch {i//10}: {e}")
+                await bot.send_message(chat_id, f"⚠️ ارسال دسته {i//10+1} ناموفق بود: {e}")
+
+        await bot.send_message(chat_id, f"✅ پردازش کامل شد، مجموعاً {len(uploaded_file_ids)} تصویر ارسال شد.")
 
     finally:
-        # پاکسازی فایل‌های موقت
-        for p in processed:
-            try: os.unlink(p)
-            except: pass
-        try: os.unlink(wm_path)
-        except: pass
-        # بازنشانی وضعیت
+        for p in processed_paths:
+            try:
+                os.unlink(p)
+            except:
+                pass
+        try:
+            os.unlink(wm_path)
+        except:
+            pass
         user_sessions.pop(chat_id, None)
 
-bot.run_polling()
+# ========== مدیریت پیام (aiosplus با polling ساده) ==========
+# توجه: روش ثبت handler در aiosplus واقعی باید بر اساس مستندات باشد،
+# در زیر یک حلقه polling ساده برای شروع نوشته شده است، ممکن است نیاز به تنظیم داشته باشد
+async def main():
+    last_update_id = 0
+    while True:
+        try:
+            updates = await bot.get_updates(offset=last_update_id + 1, timeout=30)
+            for u in updates:
+                last_update_id = u.update_id
+                msg = u.message
+                if not msg:
+                    continue
+                cid = msg.chat.id
+                text = (msg.text or "").strip()
+
+                if text == "/start":
+                    user_sessions[cid] = {"photos": [], "watermark": None, "step": "collecting"}
+                    await bot.send_message(cid, "📸 لطفاً تصاویر را ارسال کنید.\nپس از اتمام، ✅ را بفرستید.")
+                    continue
+
+                sess = user_sessions.get(cid)
+                if not sess:
+                    await bot.send_message(cid, "لطفاً ابتدا /start را بفرستید.")
+                    continue
+
+                if text == "✅" and sess["step"] == "collecting":
+                    if not sess["photos"]:
+                        await bot.send_message(cid, "هنوز تصویری ارسال نکرده‌اید.")
+                        continue
+                    sess["step"] = "waiting_wm"
+                    await bot.send_message(cid, "✅ دریافت شد. لطفاً فایل PNG واترمارک را **به صورت فایل** ارسال کنید.")
+                    continue
+
+                if sess["step"] == "waiting_wm" and msg.document:
+                    doc = msg.document
+                    if doc.mime_type and "png" in doc.mime_type:
+                        sess["watermark"] = doc.file_id
+                        sess["step"] = "processing"
+                        asyncio.create_task(process_and_send(cid, sess))
+                        continue
+                    else:
+                        await bot.send_message(cid, "⚠️ لطفاً فایل PNG ارسال کنید.")
+                        continue
+
+                if msg.photo and sess["step"] == "collecting":
+                    fid = msg.photo[-1].file_id
+                    sess["photos"].append(fid)
+                    await bot.send_message(cid, f"دریافت شد ({len(sess['photos'])} تصویر)")
+                    continue
+
+                if msg.document and sess["step"] == "collecting":
+                    doc = msg.document
+                    if doc.mime_type and doc.mime_type.startswith("image/"):
+                        sess["photos"].append(doc.file_id)
+                        await bot.send_message(cid, f"دریافت شد ({len(sess['photos'])} تصویر)")
+                    continue
+
+        except Exception as e:
+            print(f"[LOOP ERROR] {e}")
+            await asyncio.sleep(3)
+
+if __name__ == "__main__":
+    asyncio.run(main())
