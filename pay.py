@@ -12,7 +12,7 @@ from aiosplus import Bot
 from aiosplus.types import InputMediaPhoto, InputFile
 
 # ================== تنظیمات ==================
-BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:yipKJ63RVUnJ-N3sMLtsx3w7o_K7Dz0uVv8")
+BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:2bjTQBxz0WnVon7ccZIyCV4RdEQL00y-FHI")
 API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 
 bot = Bot(token=BOT_TOKEN)
@@ -61,6 +61,8 @@ async def process_and_send(chat_id, session):
     photo_ids = session["photos"]
     wm_id = session["watermark"]
     processed_paths = []
+    uploaded_file_ids = []
+    upload_msg_ids = []
 
     try:
         await bot.send_message(chat_id, "⏳ در حال پردازش تصاویر...")
@@ -83,19 +85,47 @@ async def process_and_send(chat_id, session):
             await bot.send_message(chat_id, "❌ هیچ تصویری پردازش نشد.")
             return
 
-        # مستقیماً با InputFile آلبوم را ارسال کنید، بدون نیاز به آپلود قبلی
-        # بر اساس مستندات aiosplus، send_media_group از فایل محلی پشتیبانی می‌کند [citation:2][citation:3]
-        for i in range(0, len(processed_paths), 10):
-            batch = processed_paths[i:i + 10]
-            media = [InputMediaPhoto(media=InputFile(Path(p))) for p in batch]
+        # مرحله ۱: آپلود یک‌به‌یک برای دریافت file_id (send_photo از فایل محلی پشتیبانی می‌کند [citation:4])
+        for i, p in enumerate(processed_paths):
+            try:
+                msg = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=InputFile(Path(p)),
+                )
+                fid = None
+                if hasattr(msg, 'photo') and msg.photo:
+                    fid = msg.photo[-1].file_id if isinstance(msg.photo, list) else msg.photo.file_id
+                if fid:
+                    uploaded_file_ids.append(fid)
+                    if hasattr(msg, 'message_id'):
+                        upload_msg_ids.append(msg.message_id)
+                else:
+                    print(f"[UPLOAD ERROR] photo {i}: cannot extract file_id from {msg}", flush=True)
+            except Exception as e:
+                print(f"[UPLOAD ERROR] photo {i}: {e}", flush=True)
+
+        # حذف پیام‌های آپلود شده، جلوگیری از نمایش تکراری توسط کاربر
+        for mid in upload_msg_ids:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=mid)
+            except Exception as e:
+                print(f"[DELETE ERROR] {e}", flush=True)
+
+        if not uploaded_file_ids:
+            await bot.send_message(chat_id, "❌ آپلود تصاویر ناموفق بود.")
+            return
+
+        # مرحله ۲: ارسال آلبوم با file_id (دسته‌بندی ۱۰ تایی)
+        for i in range(0, len(uploaded_file_ids), 10):
+            batch = uploaded_file_ids[i:i + 10]
+            media = [InputMediaPhoto(media=fid) for fid in batch]
             try:
                 await bot.send_media_group(chat_id=chat_id, media=media)
             except Exception as e:
                 print(f"[ALBUM ERROR] batch {i//10}: {e}", flush=True)
-                # راه‌حل جایگزین: اگر InputFile شکست خورد، ابتدا آپلود کنید و سپس پیام را حذف کنید
-                await fallback_upload_and_delete(chat_id, batch, i//10)
+                await bot.send_message(chat_id, f"⚠️ ارسال دسته {i//10+1} ناموفق: {e}")
 
-        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {len(processed_paths)} تصویر ارسال شد.")
+        await bot.send_message(chat_id, f"✅ پردازش کامل شد، {len(uploaded_file_ids)} تصویر ارسال شد.")
 
     finally:
         for p in processed_paths:
@@ -109,41 +139,6 @@ async def process_and_send(chat_id, session):
             pass
         user_sessions.pop(chat_id, None)
 
-
-async def fallback_upload_and_delete(chat_id, batch_paths, batch_idx):
-    """راه‌حل جایگزین: ابتدا آپلود کنید، file_id را دریافت کنید، پیام را حذف کنید، سپس آلبوم را ارسال کنید"""
-    uploaded_ids = []
-    upload_msg_ids = []
-    for p in batch_paths:
-        try:
-            msg = await bot.send_photo(chat_id=chat_id, photo=InputFile(Path(p)))
-            # تلاش برای استخراج file_id
-            fid = None
-            if hasattr(msg, 'photo') and msg.photo:
-                fid = msg.photo[-1].file_id if isinstance(msg.photo, list) else msg.photo.file_id
-            if fid:
-                uploaded_ids.append(fid)
-            # شناسه پیام را برای حذف ثبت کنید
-            if hasattr(msg, 'message_id'):
-                upload_msg_ids.append(msg.message_id)
-        except Exception as e:
-            print(f"[FALLBACK UPLOAD ERROR] {e}", flush=True)
-
-    # حذف پیام‌های آپلود شده، جلوگیری از اینکه کاربر تکرار ببیند
-    for mid in upload_msg_ids:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=mid)
-        except Exception as e:
-            print(f"[DELETE ERROR] {e}", flush=True)
-
-    if uploaded_ids:
-        media = [InputMediaPhoto(media=fid) for fid in uploaded_ids]
-        try:
-            await bot.send_media_group(chat_id=chat_id, media=media)
-        except Exception as e:
-            print(f"[FALLBACK ALBUM ERROR] batch {batch_idx}: {e}", flush=True)
-
-
 # ================== حلقه اصلی ربات ==================
 async def bot_loop():
     last_update_id = 0
@@ -151,7 +146,6 @@ async def bot_loop():
         try:
             updates = await bot.get_updates(offset=last_update_id + 1, timeout=30)
             for u in updates:
-                # کلید: ابتدا offset را به‌روزرسانی کنید، سپس پردازش کنید، جلوگیری از دریافت تکراری
                 last_update_id = max(last_update_id, u.update_id)
                 msg = u.message
                 if not msg:
