@@ -33,75 +33,104 @@ _session.headers.update({"Connection": "keep-alive"})
 _media_session = requests.Session()
 _media_session.headers.update({"Connection": "keep-alive"})
 
-# ================== DB Pool با health check و retry ==================
+# ================== DB Pool ==================
 _db_pool = None
 _pool_lock = threading.Lock()
+
+_DB_CONCURRENCY = 4
+_db_semaphore = threading.BoundedSemaphore(_DB_CONCURRENCY)
+
+_db_stats = {"acquired": 0, "released": 0, "errors": 0}
+_db_stats_lock = threading.Lock()
+
+def _bump(key):
+    with _db_stats_lock:
+        _db_stats[key] += 1
 
 def _init_pool():
     global _db_pool
     with _pool_lock:
-        if _db_pool is None:
-            if not DATABASE_URL:
-                raise Exception("DATABASE_URL is not set!")
-            _db_pool = pg_pool.ThreadedConnectionPool(
-                minconn=1, maxconn=8,
-                dsn=DATABASE_URL, sslmode='require',
-                keepalives=1, keepalives_idle=30,
-                keepalives_interval=10, keepalives_count=5
-            )
+        if _db_pool is not None:
+            return
+        if not DATABASE_URL:
+            raise Exception("DATABASE_URL is not set!")
+        _db_pool = pg_pool.ThreadedConnectionPool(
+            minconn=2,
+            maxconn=_DB_CONCURRENCY + 4,
+            dsn=DATABASE_URL,
+            sslmode='require',
+            keepalives=1,
+            keepalives_idle=20,
+            keepalives_interval=5,
+            keepalives_count=3,
+            connect_timeout=10,
+        )
 
-def _get_raw_conn():
-    if _db_pool is None:
-        _init_pool()
-    return _db_pool.getconn()
-
-def _is_conn_alive(conn):
-    """بررسی سریع سلامت اتصال قبل از استفاده"""
+def _safe_putconn(conn, close=False):
+    if conn is None:
+        return
     try:
-        if conn.closed:
-            return False
-        c = conn.cursor()
-        c.execute("SELECT 1")
-        c.fetchone()
-        c.close()
-        return True
-    except Exception:
-        return False
-
-def _discard_conn(conn):
-    """دور انداختن اتصال خراب"""
-    try:
-        _db_pool.putconn(conn, close=True)
-    except Exception:
+        _db_pool.putconn(conn, close=close)
+        _bump("released")
+    except Exception as e:
+        print(f"[POOL PUT FAIL] {e}", flush=True)
         try:
             conn.close()
         except Exception:
             pass
 
+def _is_conn_alive(conn):
+    try:
+        if conn is None or conn.closed:
+            return False
+        with conn.cursor() as c:
+            c.execute("SELECT 1")
+            c.fetchone()
+        return True
+    except Exception:
+        return False
+
 def _run_db(fn, retries=3):
-    """اجرای یک تابع DB با retry خودکار در صورت قطع شدن SSL"""
     last_exc = None
-    for attempt in range(retries):
-        conn = _get_raw_conn()
-        try:
-            if not _is_conn_alive(conn):
-                _discard_conn(conn)
-                conn = _get_raw_conn()
-            return fn(conn)
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
-            # خطای شبکه/SSL — اتصال رو دور بنداز و دوباره تلاش کن
-            print(f"[DB RETRY {attempt+1}] {e}", flush=True)
-            _discard_conn(conn)
-            last_exc = e
-            time.sleep(0.2 * (attempt + 1))
-        except Exception:
+    _db_semaphore.acquire()
+    try:
+        for attempt in range(retries):
+            conn = None
+            close_it = False
             try:
-                conn.rollback()
+                conn = _db_pool.getconn()
+                _bump("acquired")
+
+                if not _is_conn_alive(conn):
+                    close_it = True
+                    _safe_putconn(conn, close=True)
+                    conn = None
+                    conn = _db_pool.getconn()
+                    _bump("acquired")
+
+                return fn(conn)
+
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+                _bump("errors")
+                print(f"[DB RETRY {attempt+1}/{retries}] {type(e).__name__}: {e}", flush=True)
+                last_exc = e
+                close_it = True
+                if attempt < retries - 1:
+                    time.sleep(0.15 * (attempt + 1))
             except Exception:
-                pass
-            _db_pool.putconn(conn)
-            raise
-    raise last_exc if last_exc else Exception("DB failed")
+                try:
+                    if conn is not None:
+                        conn.rollback()
+                except Exception:
+                    close_it = True
+                raise
+            finally:
+                if conn is not None:
+                    _safe_putconn(conn, close=close_it)
+
+        raise last_exc if last_exc else Exception("DB operation failed")
+    finally:
+        _db_semaphore.release()
 
 # ================== State (thread-safe) ==================
 USER_STATE = {}
@@ -538,6 +567,10 @@ def get_prices():
 
 # ================== اینستاگرام ==================
 _INSTA_RE = re.compile(r"instagram\.com/(reel|reels|p|tv|stories)/", re.IGNORECASE)
+_INSTA_LINK_RE = re.compile(
+    r"https?://[^\s]+instagram\.com/(?:reel|reels|p|tv|stories)/[^\s]+",
+    re.IGNORECASE
+)
 
 def is_instagram_url(text):
     return bool(_INSTA_RE.search(text or ""))
@@ -621,9 +654,8 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
             except Exception:
                 pass
 
-# ================== پردازش اینستاگرام (خارج از هندلر) ==================
+# ================== پردازش اینستاگرام ==================
 def process_instagram(chat_id, url, msg_id):
-    """لینک اینستا از هر جا اومد، اینجا دانلود انجام می‌شه"""
     try:
         licensed = is_license_active(chat_id)
         if not licensed:
@@ -660,7 +692,6 @@ def process_instagram(chat_id, url, msg_id):
 
 # ================== هندلر اصلی ==================
 def handle_message(cid, txt, msg_id, chat_meta):
-    # ذخیره کاربر در پس‌زمینه (بلاک نکنه)
     try:
         is_new = save_user(cid, chat_meta.get("first_name", ""), chat_meta.get("username", ""))
     except Exception as e:
@@ -673,10 +704,9 @@ def handle_message(cid, txt, msg_id, chat_meta):
     except Exception as e:
         print(f"[BLOCK CHECK FAIL] {e}", flush=True)
 
-    # ========== اولویت ۱: لینک اینستاگرام (از هر جای ربات) ==========
+    # ========== اولویت ۱: لینک اینستاگرام ==========
     if is_instagram_url(txt):
-        # اگه چند لینک توی متن هست، همه رو پردازش کن
-        links = re.findall(r"https?://[^\s]+instagram\.com/(?:reel|reels|p|tv|stories)/[^\s]+", txt)
+        links = _INSTA_LINK_RE.findall(txt)
         if not links:
             links = [txt.strip()]
         for link in links:
@@ -840,7 +870,7 @@ def handle_message(cid, txt, msg_id, chat_meta):
          msg_id, MAIN_MENU)
 
 # ================== حلقه اصلی ==================
-_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="msg")
+_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="msg")
 
 def bot_loop():
     offset = 0
@@ -879,10 +909,34 @@ def _safe_handle(cid, txt, msg_id, chat_meta):
         except Exception:
             pass
 
+# ================== Pool Watchdog ==================
+def _pool_watchdog():
+    while True:
+        time.sleep(60)
+        try:
+            if _db_pool is None:
+                continue
+            test = _db_pool.getconn()
+            _safe_putconn(test)
+        except Exception as e:
+            print(f"[POOL WATCHDOG] rebuilding pool: {e}", flush=True)
+            try:
+                with _pool_lock:
+                    old = _db_pool
+                    _db_pool = None
+                    try:
+                        old.closeall()
+                    except Exception:
+                        pass
+                _init_pool()
+            except Exception as e2:
+                print(f"[POOL WATCHDOG REBUILD FAIL] {e2}", flush=True)
+
 # ================== اجرا ==================
 if __name__ == "__main__":
     _init_pool()
     init_db()
     threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=_pool_watchdog, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
