@@ -1,214 +1,153 @@
 import os
-import json
-import hmac
-import hashlib
-import sqlite3
-from urllib.parse import parse_qsl
-from flask import Flask, request, jsonify, Response
-import requests
-
-app = Flask(__name__)
+import tempfile
+from PIL import Image
+from radvinsplus import Bot, Filters
 
 # ================== تنظیمات ==================
-# این مقادیر را در Render به عنوان Environment Variable تنظیم کنید
-APP_TOKEN = os.environ.get("EITAA_APP_TOKEN", "80377164:Y]7AthSRN-ZF.Fzqa%S-%7@tVjurX-UtzCS9Ofs-K9G#@DfoA-j)NyMl7MT-bUmlm?5mh-vpW6RKNR6-r6&5jzC9j-e4YJ~ux,w-A$YFau0o?-BkG#A.[^K-w(sOirsRX-P0eNVoL5$-IGoVg4ec4-BcdMlpxrD-n0WPUxaoS-nDMZFxI{8-zbWuDG2aq-AP)tdElq,-kr")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "a")
-DATABASE = "users.db"
+BOT_TOKEN = os.environ.get("SOROUSH_BOT_TOKEN", "71350806:yipKJ63RVUnJ-N3sMLtsx3w7o_K7Dz0uVv8")
+bot = Bot(BOT_TOKEN)
 
-if not APP_TOKEN:
-    raise RuntimeError("EITAA_APP_TOKEN environment variable is not set!")
-if not ADMIN_PASSWORD:
-    raise RuntimeError("ADMIN_PASSWORD environment variable is not set!")
+# وضعیت هر کاربر: {chat_id: {"photos": [file_id, ...], "watermark": file_id|None}}
+user_sessions = {}
 
-# ================== دیتابیس ==================
-def init_db():
-    conn = sqlite3.connect(DATABASE)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
-        chat_id INTEGER PRIMARY KEY,
-        first_name TEXT,
-        username TEXT,
-        registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )''')
-    conn.commit()
-    conn.close()
+# ================== توابع پردازش تصویر ==================
+def apply_watermark(base_path, wm_path, out_path):
+    """واترمارک PNG را در پایین وسط تصویر پایه قرار می‌دهد و به صورت خودکار مقیاس‌بندی می‌کند"""
+    base = Image.open(base_path).convert("RGBA")
+    wm = Image.open(wm_path).convert("RGBA")
 
-def add_user(chat_id, first_name="", username=""):
-    conn = sqlite3.connect(DATABASE)
-    c = conn.cursor()
-    c.execute("""INSERT INTO users (chat_id, first_name, username)
-                 VALUES (?, ?, ?)
-                 ON CONFLICT(chat_id) DO UPDATE SET
-                    first_name=excluded.first_name,
-                    username=excluded.username""",
-              (chat_id, first_name, username))
-    conn.commit()
-    conn.close()
+    # عرض واترمارک = 12% عرض تصویر پایه
+    target_w = int(base.width * 0.12)
+    ratio = target_w / wm.width
+    wm = wm.resize((target_w, int(wm.height * ratio)), Image.Resampling.LANCZOS)
 
-def get_all_users():
-    conn = sqlite3.connect(DATABASE)
-    c = conn.cursor()
-    c.execute("SELECT chat_id FROM users")
-    users = [row[0] for row in c.fetchall()]
-    conn.close()
-    return users
+    # موقعیت: پایین وسط، فاصله 3% از لبه پایین
+    x = (base.width - wm.width) // 2
+    y = base.height - wm.height - int(base.height * 0.03)
 
-# ================== اعتبارسنجی initData ==================
-def verify_init_data(init_data_str, bot_token):
+    base.alpha_composite(wm, (x, y))
+    base.convert("RGB").save(out_path, quality=95)
+
+# ================== دانلود فایل (از طریق getFile و مسیر فایل) ==================
+# radvinsplus جزئیات پیاده‌سازی دانلود را مشخص نکرده است، در زیر یک تابع مرجع بر اساس قالب استاندارد Bot API ارائه شده
+# در عمل باید از متدهای دانلود ارائه شده توسط کتابخانه استفاده کنید یا مستقیماً درخواست HTTP ارسال کنید
+import requests
+
+def download_file(file_id, save_path):
+    # دریافت file_path (نیاز به پیاده‌سازی بر اساس متد کتابخانه یا درخواست مستقیم)
+    resp = requests.post(f"https://api.splus.ir/bot{BOT_TOKEN}/getFile", json={"file_id": file_id})
+    data = resp.json()
+    if not data.get("ok"):
+        raise Exception(f"getFile failed: {data}")
+    file_path = data["result"]["file_path"]
+    # دانلود فایل
+    file_resp = requests.get(f"https://api.splus.ir/file/bot{BOT_TOKEN}/{file_path}")
+    with open(save_path, "wb") as f:
+        f.write(file_resp.content)
+
+# ================== منطق اصلی ربات ==================
+@bot.command("start")
+def start(ctx):
+    user_sessions[ctx.chat_id] = {"photos": [], "watermark": None}
+    ctx.reply("📸 لطفاً تصاویری که نیاز به واترمارک دارند را ارسال کنید.\n"
+              "پس از تکمیل ارسال، ✅ را ارسال کنید.")
+
+@bot.on_message(filters=Filters.photo)
+def on_photo(ctx):
+    session = user_sessions.get(ctx.chat_id)
+    if session is None:
+        ctx.reply("لطفاً ابتدا /start را ارسال کنید")
+        return
+    # دریافت file_id تصویر با بالاترین وضوح
+    file_id = ctx.message.photo[-1].file_id
+    session["photos"].append(file_id)
+    ctx.reply(f"دریافت شد ({len(session['photos'])} تصویر)")
+
+@bot.on_message(filters=Filters.text)
+def on_text(ctx):
+    text = ctx.text.strip()
+    session = user_sessions.get(ctx.chat_id)
+    if session is None:
+        ctx.reply("لطفاً ابتدا /start را ارسال کنید")
+        return
+
+    # مرحله 1: دریافت ✅، درخواست واترمارک
+    if text == "✅" and session["watermark"] is None:
+        if not session["photos"]:
+            ctx.reply("هنوز تصویری دریافت نکرده‌اید، لطفاً ابتدا تصاویر را ارسال کنید.")
+            return
+        ctx.reply("✅ دریافت شد. لطفاً فایل PNG واترمارک را ارسال کنید (لطفاً به صورت فایل ارسال کنید تا کیفیت حفظ شود).")
+        return
+
+    # مرحله 2: دریافت واترمارک و شروع پردازش
+    if session["watermark"] is None:
+        # بررسی اینکه آیا فایل PNG ارسال شده است
+        if hasattr(ctx.message, "document") and ctx.message.document:
+            doc = ctx.message.document
+            if doc.mime_type and "png" in doc.mime_type:
+                session["watermark"] = doc.file_id
+                ctx.reply("⏳ واترمارک دریافت شد، در حال پردازش تصاویر...")
+                process_and_send(ctx.chat_id, session)
+                return
+        ctx.reply("لطفاً فایل PNG واترمارک را ارسال کنید، یا ابتدا ✅ را ارسال کنید.")
+        return
+
+def process_and_send(chat_id, session):
+    """دانلود، افزودن واترمارک، ارسال گروهی"""
+    photo_ids = session["photos"]
+    wm_id = session["watermark"]
+    total = len(photo_ids)
+    processed = []
+
     try:
-        params = dict(parse_qsl(init_data_str, keep_blank_values=True))
-        received_hash = params.pop('hash', None)
-        if not received_hash:
-            return None
+        # دانلود واترمارک
+        wm_path = tempfile.mktemp(suffix=".png")
+        download_file(wm_id, wm_path)
 
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-
-        if hmac.compare_digest(calculated_hash, received_hash):
-            return json.loads(params.get('user', '{}'))
-        return None
-    except Exception as e:
-        print(f"Error verifying initData: {e}")
-        return None
-
-# ================== مسیرهای برنامک ==================
-@app.route('/')
-def index():
-    html_content = """
-    <!DOCTYPE html>
-    <html lang="fa" dir="rtl">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>برنامک من</title>
-        <script src="https://developer.eitaa.com/eitaa-web-app.js"></script>
-        <script>
-            if (window.Eitaa && window.Eitaa.WebApp) {
-                const initData = window.Eitaa.WebApp.initData;
-                if (initData) {
-                    fetch(window.location.origin + '/register-user', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ initData: initData })
-                    })
-                    .then(r => r.json())
-                    .then(d => console.log('پاسخ سرور:', d))
-                    .catch(e => console.error('خطا:', e));
-                }
-            }
-        </script>
-        <style>
-            body { font-family: Tahoma, sans-serif; text-align: center; padding: 50px; }
-        </style>
-    </head>
-    <body>
-        <h1>سلام! به برنامک ما خوش آمدید.</h1>
-        <p>اطلاعات شما در حال ثبت است...</p>
-    </body>
-    </html>
-    """
-    return Response(html_content, mimetype='text/html')
-
-@app.route('/favicon.ico')
-def favicon():
-    return '', 204
-
-@app.route('/register-user', methods=['POST'])
-def register_user():
-    data = request.get_json(silent=True) or {}
-    init_data = data.get('initData')
-
-    if not init_data:
-        return jsonify({"status": "error", "message": "initData missing"}), 400
-
-    user = verify_init_data(init_data, APP_TOKEN)
-    if user and user.get('id'):
-        add_user(
-            chat_id=user['id'],
-            first_name=user.get('first_name', ''),
-            username=user.get('username', '')
-        )
-        print(f"✅ کاربر جدید ثبت شد: {user['id']}")
-        return jsonify({"status": "ok", "chat_id": user['id']})
-    return jsonify({"status": "error", "message": "Invalid initData"}), 403
-
-@app.route('/users')
-def list_users():
-    users = get_all_users()
-    return jsonify({"count": len(users), "chat_ids": users})
-
-# ================== پنل ادمین ==================
-@app.route('/admin', methods=['GET', 'POST'])
-def admin_panel():
-    if request.method == 'POST':
-        password = request.form.get('password', '')
-        if not hmac.compare_digest(password, ADMIN_PASSWORD):
-            return "رمز عبور اشتباه است", 403
-
-        message_text = (request.form.get('message') or '').strip()
-
-        if not message_text:
-            return "لطفاً متن پیام را وارد کنید", 400
-
-        users = get_all_users()
-        if not users:
-            return "هیچ کاربری ثبت نشده است", 400
-
-        success_count = 0
-        for chat_id in users:
+        for i, pid in enumerate(photo_ids):
             try:
-                url = "https://eitaayar.ir/api/app/sendMessage"
-                payload = {
-                    "token": APP_TOKEN,
-                    "chat_id": chat_id,
-                    "text": message_text,
-                }
-                response = requests.post(url, json=payload, timeout=15)
-                result = response.json()
-                print(f"پاسخ ایتا برای {chat_id}: {result}")
+                # دانلود تصویر اصلی
+                base_path = tempfile.mktemp(suffix=".jpg")
+                download_file(pid, base_path)
 
-                if result.get("ok") is True:
-                    success_count += 1
-                else:
-                    print(f"❌ خطا برای {chat_id}: {result.get('description', result)}")
+                # افزودن واترمارک
+                out_path = tempfile.mktemp(suffix=".jpg")
+                apply_watermark(base_path, wm_path, out_path)
+                processed.append(out_path)
+
+                # پاکسازی فایل موقت تصویر اصلی
+                os.unlink(base_path)
             except Exception as e:
-                print(f"❌ خطا در ارسال به {chat_id}: {e}")
+                print(f"[PROCESS ERROR] photo {i}: {e}")
+                continue
 
-        return f"پیام به {success_count} از {len(users)} کاربر ارسال شد."
+        if not processed:
+            bot.send_message(chat_id, "❌ همه تصاویر پردازش نشدند، لطفاً دوباره تلاش کنید.")
+            return
 
-    admin_html = """
-    <!DOCTYPE html>
-    <html lang="fa" dir="rtl">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>پنل ادمین</title>
-        <style>
-            body { font-family: Tahoma, sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; }
-            input, textarea { width: 100%; padding: 10px; margin: 8px 0; box-sizing: border-box; }
-            button { background: #EF7F1A; color: white; padding: 12px 20px; border: none; cursor: pointer; }
-            label { font-weight: bold; margin-top: 15px; display: block; }
-        </style>
-    </head>
-    <body>
-        <h2>پنل ارسال پیام</h2>
-        <form method="POST">
-            <label>رمز عبور:</label>
-            <input type="password" name="password" required>
+        # ارسال گروهی، حداکثر 10 تصویر در هر گروه (محدودیت Bot API)
+        for i in range(0, len(processed), 10):
+            batch = processed[i:i+10]
+            # توجه: نام متد و فرمت پارامترهای radvinsplus باید بر اساس مستندات رسمی تأیید شود
+            # در زیر با مراجعه به قالب استاندارد Bot API نوشته شده است
+            media = [{"type": "photo", "media": open(p, "rb")} for p in batch]
+            try:
+                # ⚠️ اینجا نیاز به تأیید نام متد radvinsplus دارد
+                bot.send_media_group(chat_id, media)
+            except Exception as e:
+                print(f"[SEND ERROR] {e}")
+                bot.send_message(chat_id, f"خطا در ارسال گروه {i//10+1}: {e}")
 
-            <label>متن پیام:</label>
-            <textarea name="message" rows="6" placeholder="متن پیام..." required></textarea>
+        bot.send_message(chat_id, f"✅ پردازش کامل شد، مجموعاً {len(processed)} تصویر ارسال شد.")
 
-            <button type="submit">ارسال به همه کاربران</button>
-        </form>
-    </body>
-    </html>
-    """
-    return Response(admin_html, mimetype='text/html')
+    finally:
+        # پاکسازی فایل‌های موقت
+        for p in processed:
+            try: os.unlink(p)
+            except: pass
+        try: os.unlink(wm_path)
+        except: pass
+        # بازنشانی وضعیت
+        user_sessions.pop(chat_id, None)
 
-# ================== راه‌اندازی ==================
-init_db()
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+bot.run_polling()
