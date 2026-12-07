@@ -1,0 +1,9 @@
+soroush-bot>=1.0.0
+Pillow
+pypdf
+pdf2image
+qrcode[pil]
+pytesseract
+python-dotenv
+irgateway
+requests
