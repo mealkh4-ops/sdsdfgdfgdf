@@ -1,4 +1,5 @@
 soroush-bot>=1.0.0
+Flask
 Pillow
 pypdf
 pdf2image
