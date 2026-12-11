@@ -12,6 +12,9 @@ from zoneinfo import ZoneInfo
 from flask import Flask
 from persian_text_guard import ProfanityFilter, WordList
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 
 # ============================================================
 # Configuration
@@ -38,18 +41,40 @@ profanity_filter = ProfanityFilter(WordList.persian_default())
 
 
 # ============================================================
-# HTTP sessions
+# HTTP sessions (tuned for parallel media transfer)
 # ============================================================
 
-_session = requests.Session()
-_session.headers.update({"Connection": "keep-alive"})
+def _build_session(pool_size=20, retries=2):
+    session = requests.Session()
+    session.headers.update({"Connection": "keep-alive"})
 
-_media_session = requests.Session()
-_media_session.headers.update({"Connection": "keep-alive"})
+    retry = Retry(
+        total=retries,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET", "POST"]),
+    )
+
+    adapter = HTTPAdapter(
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+        max_retries=retry,
+    )
+
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+# Control messages (getUpdates, sendMessage, ...)
+_session = _build_session(pool_size=20, retries=2)
+
+# Media transfer (CDN download + Soroush upload)
+_media_session = _build_session(pool_size=30, retries=1)
 
 
 # ============================================================
-# Keyboards & buttons (defined before any function that uses them)
+# Keyboards & buttons
 # ============================================================
 
 BTN_PRICES = "💰 نرخ دلار و طلا"
@@ -248,8 +273,8 @@ def get_admin_broadcasts(kind=None, chat_id=None):
 def delete_admin_broadcasts(kind=None, chat_id=None):
     """
     Delete recorded broadcast messages via the API.
-    Only successfully deleted (or already-gone) records are removed
-    from memory; failures are kept so they can be retried.
+    Only successfully deleted records are removed from memory;
+    failures are kept so they can be retried.
     """
     targets = get_admin_broadcasts(kind=kind, chat_id=chat_id)
 
@@ -434,44 +459,90 @@ def delete_message(chat_id, message_id):
     )
 
 
-def _send_media(chat_id, file_path, field_name, endpoint, timeout, caption=None, reply_to=None):
+# ============================================================
+# Media send helpers (support path OR file-like stream)
+# ============================================================
+
+def _post_media(
+    chat_id,
+    field_name,
+    endpoint,
+    file_obj,
+    filename,
+    mime_type,
+    caption=None,
+    reply_to=None,
+    timeout=(15, 600),
+):
+    """
+    Send a media file to Soroush.
+
+    file_obj can be:
+      - a path (str/bytes/PathLike): opened here
+      - a file-like object: used as-is (e.g. streaming wrapper)
+    """
     url = f"{API_BASE}/{endpoint}"
+    should_close = False
 
     try:
-        with open(file_path, "rb") as file_obj:
-            files = {field_name: file_obj}
-            data = {"chat_id": chat_id}
+        if isinstance(file_obj, (str, bytes, os.PathLike)):
+            file_obj = open(file_obj, "rb")
+            should_close = True
 
-            if caption:
-                data["caption"] = caption[:1000]
+        files = {field_name: (filename, file_obj, mime_type)}
+        data = {"chat_id": chat_id}
 
-            if reply_to:
-                data["reply_to_message_id"] = reply_to
+        if caption:
+            data["caption"] = caption[:1000]
 
-            response = _media_session.post(
-                url,
-                data=data,
-                files=files,
-                timeout=timeout,
-            )
-            return response.json()
+        if reply_to:
+            data["reply_to_message_id"] = reply_to
+
+        response = _media_session.post(
+            url,
+            data=data,
+            files=files,
+            timeout=timeout,
+        )
+        return response.json()
 
     except Exception as exc:
         print(f"[{endpoint.upper()} ERROR] {exc}", flush=True)
         return {"ok": False, "description": str(exc)}
 
+    finally:
+        if should_close:
+            try:
+                file_obj.close()
+            except Exception:
+                pass
 
-def send_video(chat_id, video_path, caption=None, reply_to=None):
-    return _send_media(
-        chat_id, video_path, "video", "sendVideo", 180,
-        caption=caption, reply_to=reply_to,
+
+def send_video(chat_id, video_source, caption=None, reply_to=None):
+    return _post_media(
+        chat_id=chat_id,
+        field_name="video",
+        endpoint="sendVideo",
+        file_obj=video_source,
+        filename="video.mp4",
+        mime_type="video/mp4",
+        caption=caption,
+        reply_to=reply_to,
+        timeout=(15, 600),
     )
 
 
-def send_photo(chat_id, photo_path, caption=None, reply_to=None):
-    return _send_media(
-        chat_id, photo_path, "photo", "sendPhoto", 120,
-        caption=caption, reply_to=reply_to,
+def send_photo(chat_id, photo_source, caption=None, reply_to=None):
+    return _post_media(
+        chat_id=chat_id,
+        field_name="photo",
+        endpoint="sendPhoto",
+        file_obj=photo_source,
+        filename="photo.jpg",
+        mime_type="image/jpeg",
+        caption=caption,
+        reply_to=reply_to,
+        timeout=(15, 300),
     )
 
 
@@ -534,9 +605,9 @@ def get_prices():
             f"💵 دلار: {find('price_dollar_rl', 'dollar_rl')} ریال\n"
             "───────────────\n"
             f"🥇 گرم طلا: {find('geram18')} ریال\n"
-            f"🪙 سکه: {find('sekee', 'sekke_emami')} ریال\n"
-            f"🪙 نیم: {find('nim', 'sekke_nim')} ریال\n"
-            f"🪙 ربع: {find('rob', 'sekke_rob')} ریال\n"
+            f"🪙 سکه: {find('sekke_emami', 'sekee')} ریال\n"
+            f"🪙 نیم: {find('sekke_nim', 'nim')} ریال\n"
+            f"🪙 ربع: {find('sekke_rob', 'rob')} ریال\n"
             "───────────────\n"
             f"🕐 {iran_datetime_str()}"
         )
@@ -599,18 +670,158 @@ def extract_instagram_links(text):
 
 
 # ============================================================
-# Instagram download and upload
+# Instagram download + upload (streaming, no temp file)
 # ============================================================
+
+def _classify_items(data):
+    """Normalize FastSaver response into (url, type, caption) tuples."""
+    media_type = data.get("type", "")
+    general_caption = data.get("caption") or data.get("title") or ""
+    items = []
+
+    if media_type == "album":
+        for index, item in enumerate(data.get("items", [])):
+            download_url = item.get("download_url")
+            if not download_url:
+                continue
+
+            item_caption = item.get("caption") or ""
+            if not item_caption and index == 0:
+                item_caption = general_caption
+
+            items.append((
+                download_url,
+                item.get("type", "video"),
+                item_caption,
+            ))
+
+    elif media_type in ("video", "image"):
+        download_url = data.get("download_url")
+        if download_url:
+            items.append((download_url, media_type, general_caption))
+
+    else:
+        # Fallback for unknown single-item responses
+        download_url = data.get("download_url")
+        if download_url:
+            fallback_type = "image" if media_type == "photo" else "video"
+            items.append((download_url, fallback_type, general_caption))
+
+    return items
+
+
+class _StreamWrapper:
+    """
+    File-like adapter that turns an iterator of byte chunks into
+    an object with .read(size) so `requests` can stream it directly.
+    """
+
+    def __init__(self, iterator, peek=b""):
+        self._iter = iterator
+        self._buf = peek
+        self._exhausted = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunks = [self._buf]
+            self._buf = b""
+            for chunk in self._iter:
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        while len(self._buf) < size and not self._exhausted:
+            try:
+                self._buf += next(self._iter)
+            except StopIteration:
+                self._exhausted = True
+                break
+
+        if len(self._buf) <= size:
+            out, self._buf = self._buf, b""
+            return out
+
+        out = self._buf[:size]
+        self._buf = self._buf[size:]
+        return out
+
+
+def _stream_one_item(chat_id, download_url, item_type, caption, reply_to):
+    """
+    Download and upload one item in a single streaming pass.
+    Download and upload run simultaneously over the same HTTP body.
+    Returns True on success, False otherwise.
+    """
+    is_video = item_type == "video"
+
+    try:
+        media_response = _media_session.get(
+            download_url,
+            stream=True,
+            timeout=(15, 300),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        media_response.raise_for_status()
+
+        # Peek to avoid sending an empty body
+        first_chunk = next(media_response.iter_content(1024), None)
+        if not first_chunk:
+            print("[MEDIA ERROR] Empty stream.", flush=True)
+            media_response.close()
+            return False
+
+        def combined_stream():
+            yield first_chunk
+            for chunk in media_response.iter_content(1024 * 128):
+                if chunk:
+                    yield chunk
+
+        stream = _StreamWrapper(combined_stream())
+
+        try:
+            if is_video:
+                result = send_video(
+                    chat_id, stream,
+                    caption=caption or None,
+                    reply_to=reply_to,
+                )
+            else:
+                result = send_photo(
+                    chat_id, stream,
+                    caption=caption or None,
+                    reply_to=reply_to,
+                )
+        finally:
+            try:
+                media_response.close()
+            except Exception:
+                pass
+
+        if result.get("ok"):
+            return True
+
+        print(f"[SEND MEDIA FAILED] {result}", flush=True)
+        return False
+
+    except requests.exceptions.Timeout:
+        print("[MEDIA STREAM TIMEOUT]", flush=True)
+        return False
+
+    except requests.exceptions.RequestException as exc:
+        print(f"[MEDIA STREAM NETWORK ERROR] {exc}", flush=True)
+        return False
+
+    except Exception as exc:
+        print(f"[MEDIA STREAM ERROR] {exc}", flush=True)
+        return False
+
 
 def download_and_send_instagram(chat_id, url, reply_to=None):
     """
-    Download media from FastSaver and upload it to Soroush.
-    Returns True if at least one item was sent, False otherwise.
+    Fetch metadata from FastSaver, then stream each media item
+    directly from CDN into the upload request.
+    Returns True if at least one item was sent successfully.
     """
-    temp_files = []
     progress_message_id = None
-    sent_any = False
-    attempted_any = False
 
     try:
         progress_result = send(
@@ -620,7 +831,9 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
         )
 
         if progress_result.get("ok"):
-            progress_message_id = progress_result.get("result", {}).get("message_id")
+            progress_message_id = (
+                progress_result.get("result", {}).get("message_id")
+            )
 
         response = _session.get(
             FASTSAVER_ENDPOINT,
@@ -639,101 +852,39 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
             send(chat_id, f"⚠️ {error}", reply_to)
             return False
 
-        media_type = data.get("type", "")
-        general_caption = data.get("caption") or data.get("title") or ""
-
-        items = []
-
-        if media_type == "album":
-            for index, item in enumerate(data.get("items", [])):
-                download_url = item.get("download_url")
-                if not download_url:
-                    continue
-
-                item_caption = item.get("caption") or ""
-                if not item_caption and index == 0:
-                    item_caption = general_caption
-
-                items.append((
-                    download_url,
-                    item.get("type", "video"),
-                    item_caption,
-                ))
-
-        elif media_type in ("video", "image"):
-            download_url = data.get("download_url")
-            if download_url:
-                items.append((download_url, media_type, general_caption))
-
-        else:
-            # Fallback: single-item responses with unknown type
-            download_url = data.get("download_url")
-            if download_url:
-                fallback_type = "image" if media_type == "photo" else "video"
-                items.append((download_url, fallback_type, general_caption))
+        items = _classify_items(data)
 
         if not items:
             send(chat_id, "⚠️ محتوایی برای این لینک پیدا نشد.", reply_to)
             return False
 
+        sent_any = False
+
         for download_url, item_type, caption in items:
-            attempted_any = True
-            is_video = item_type == "video"
-            suffix = ".mp4" if is_video else ".jpg"
-
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
-                temp_path = temp_file.name
-
-            temp_files.append(temp_path)
-
-            try:
-                media_response = _media_session.get(
-                    download_url,
-                    stream=True,
-                    timeout=(15, 180),
-                )
-                try:
-                    media_response.raise_for_status()
-
-                    with open(temp_path, "wb") as output_file:
-                        for chunk in media_response.iter_content(chunk_size=1024 * 128):
-                            if chunk:
-                                output_file.write(chunk)
-                finally:
-                    media_response.close()
-            except Exception as exc:
-                print(f"[MEDIA DOWNLOAD ERROR] {exc}", flush=True)
-                continue
-
-            if os.path.getsize(temp_path) == 0:
-                print("[MEDIA ERROR] Downloaded file is empty.", flush=True)
-                continue
-
-            if is_video:
-                result = send_video(chat_id, temp_path, caption=caption or None, reply_to=reply_to)
-            else:
-                result = send_photo(chat_id, temp_path, caption=caption or None, reply_to=reply_to)
-
-            if result.get("ok"):
+            if _stream_one_item(
+                chat_id, download_url, item_type, caption, reply_to,
+            ):
                 sent_any = True
-            else:
-                print(f"[SEND MEDIA FAILED] {result}", flush=True)
 
         return sent_any
 
     except requests.exceptions.Timeout:
         send(chat_id, "⚠️ زمان دریافت محتوا به پایان رسید.", reply_to)
-        return sent_any
+        return False
 
     except requests.exceptions.RequestException as exc:
         print(f"[FASTSAVER NETWORK ERROR] {exc}", flush=True)
         send(chat_id, "⚠️ خطا در ارتباط با سرویس دریافت محتوا.", reply_to)
-        return sent_any
+        return False
 
     except Exception as exc:
         print(f"[INSTAGRAM ERROR] {exc}", flush=True)
-        send(chat_id, "⚠️ هنگام دریافت یا ارسال محتوا خطایی رخ داد.", reply_to)
-        return sent_any
+        send(
+            chat_id,
+            "⚠️ هنگام دریافت یا ارسال محتوا خطایی رخ داد.",
+            reply_to,
+        )
+        return False
 
     finally:
         if progress_message_id:
@@ -741,13 +892,6 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
                 delete_message(chat_id, progress_message_id)
             except Exception as exc:
                 print(f"[PROGRESS DELETE ERROR] {exc}", flush=True)
-
-        for file_path in temp_files:
-            try:
-                if os.path.exists(file_path):
-                    os.unlink(file_path)
-            except Exception as exc:
-                print(f"[TEMP FILE DELETE ERROR] {exc}", flush=True)
 
 
 def process_instagram(chat_id, url, msg_id):
@@ -811,6 +955,21 @@ def set_state(chat_id, value):
 
 
 # ============================================================
+# Worker pools (control vs download isolated)
+# ============================================================
+
+_control_executor = ThreadPoolExecutor(
+    max_workers=20,
+    thread_name_prefix="control-worker",
+)
+
+_download_executor = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="download-worker",
+)
+
+
+# ============================================================
 # Flask health routes
 # ============================================================
 
@@ -827,7 +986,7 @@ def health_check():
 
 def _handle_admin_command(chat_id, text, message_id):
     """
-    Returns True if the command was handled by the admin layer.
+    Returns True if the command was handled.
     Only invoked when chat_id == ADMIN_ID.
     """
     if text == "/users":
@@ -982,7 +1141,7 @@ def handle_message(chat_id, text, message_id, chat_meta):
         chat_meta.get("username", ""),
     )
 
-    # Blocked users: notify and stop (admin is never blocked from control).
+    # Blocked users: notify and stop (admin is exempt)
     if is_user_blocked(chat_id) and chat_id != ADMIN_ID:
         send(
             chat_id,
@@ -991,16 +1150,16 @@ def handle_message(chat_id, text, message_id, chat_meta):
         )
         return
 
-    # Log user messages (for admin reports)
+    # Log user messages for admin reports
     if text and not text.startswith("/"):
         log_message(chat_id, text)
 
-    # Admin commands (only when admin is configured)
+    # Admin commands
     if ADMIN_ID and chat_id == ADMIN_ID:
         if _handle_admin_command(chat_id, text, message_id):
             return
 
-    # Instagram links
+    # Instagram links -> dispatch to download pool
     if is_instagram_url(text):
         links = extract_instagram_links(text)
 
@@ -1014,7 +1173,12 @@ def handle_message(chat_id, text, message_id, chat_meta):
             return
 
         for link in links:
-            process_instagram(chat_id, link, message_id)
+            _download_executor.submit(
+                process_instagram,
+                chat_id,
+                link,
+                message_id,
+            )
 
         return
 
@@ -1098,14 +1262,8 @@ def handle_message(chat_id, text, message_id, chat_meta):
 
 
 # ============================================================
-# Worker pool and polling loop
+# Safe wrapper + polling loop
 # ============================================================
-
-_executor = ThreadPoolExecutor(
-    max_workers=10,
-    thread_name_prefix="message-worker",
-)
-
 
 def safe_handle(chat_id, text, message_id, chat_meta):
     try:
@@ -1168,7 +1326,7 @@ def bot_loop():
                     flush=True,
                 )
 
-                _executor.submit(
+                _control_executor.submit(
                     safe_handle,
                     chat_id,
                     text,
@@ -1195,7 +1353,10 @@ if __name__ == "__main__":
     if ADMIN_ID:
         print(f"[CONFIG] Admin ID: {ADMIN_ID}", flush=True)
     else:
-        print("[CONFIG WARNING] ADMIN_ID is not configured; admin panel disabled.", flush=True)
+        print(
+            "[CONFIG WARNING] ADMIN_ID is not configured; admin panel disabled.",
+            flush=True,
+        )
 
     threading.Thread(
         target=bot_loop,
