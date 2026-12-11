@@ -944,8 +944,7 @@ def handle_message(chat_id, text, message_id, chat_meta):
 )
 
 if is_user_blocked(chat_id):
-    return
-
+    
 # ثبت پیام کاربر برای گزارش مدیریتی
 if text and not text.startswith("/"):
     log_message(chat_id, text)
