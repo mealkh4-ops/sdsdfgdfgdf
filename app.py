@@ -2,7 +2,6 @@ import os
 import re
 import time
 import threading
-import sqlite3
 import requests
 import tempfile
 from datetime import datetime, timezone, timedelta
@@ -26,10 +25,6 @@ API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 FASTSAVER_API_KEY = os.environ.get("FASTSAVER_API_KEY", "").strip()
 FASTSAVER_ENDPOINT = "https://api.fastsaver.io/v1/fetch"
 
-# Render Persistent Disk mount path should be /var/data.
-# Set DATABASE_PATH=/var/data/bot.db in Render environment variables.
-DATABASE_PATH = os.environ.get("DATABASE_PATH", "/var/data/bot.db")
-
 FREE_LIMIT = 20
 TEHRAN = ZoneInfo("Asia/Tehran")
 
@@ -48,159 +43,79 @@ _media_session = requests.Session()
 _media_session.headers.update({"Connection": "keep-alive"})
 
 
+
+
 # ============================================================
-# SQLite
+# In-memory storage (NO DATABASE)
 # ============================================================
 
-_db_init_lock = threading.Lock()
-_db_initialized = False
+_memory_lock = threading.RLock()
 
+# اطلاعات کاربران
+USERS = {}
 
-def get_db():
-    """Create a short-lived SQLite connection for one operation."""
-    conn = sqlite3.connect(
-        DATABASE_PATH,
-        timeout=30,
-        check_same_thread=False,
-    )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+# سهمیه روزانه کاربران
+DAILY_LIMITS = {}
 
+# تاریخچه دانلودها و پیام‌ها
+USER_ACTIVITY = []
+MESSAGES_LOG = []
 
-def init_db():
-    global _db_initialized
+# تاریخچه پیام‌های مدیریتی
+ADMIN_BROADCASTS = []
 
-    with _db_init_lock:
-        if _db_initialized:
-            return
-
-        parent = os.path.dirname(DATABASE_PATH)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-
-        conn = get_db()
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS users (
-                    chat_id INTEGER PRIMARY KEY,
-                    first_name TEXT,
-                    username TEXT,
-                    is_blocked INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE TABLE IF NOT EXISTS daily_limits (
-                    chat_id INTEGER NOT NULL,
-                    usage_date TEXT NOT NULL,
-                    count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (chat_id, usage_date),
-                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS user_activity (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chat_id INTEGER NOT NULL,
-                    url TEXT,
-                    action_time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS messages_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chat_id INTEGER NOT NULL,
-                    message_text TEXT,
-                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS admin_broadcasts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chat_id INTEGER,
-                    message_id INTEGER,
-                    kind TEXT,
-                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_activity_chat_time
-                ON user_activity(chat_id, action_time DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_msg_chat_time
-                ON messages_log(chat_id, sent_at DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_broadcast_kind_time
-                ON admin_broadcasts(kind, sent_at DESC);
-            """)
-            conn.commit()
-            _db_initialized = True
-        finally:
-            conn.close()
+# محدودیت حافظه گزارش‌ها
+MAX_ACTIVITY_LOGS = 5000
+MAX_MESSAGE_LOGS = 5000
+MAX_BROADCAST_LOGS = 5000
 
 
 def save_user(chat_id, first_name, username):
-    conn = get_db()
-    try:
-        exists = conn.execute(
-            "SELECT 1 FROM users WHERE chat_id=?",
-            (chat_id,),
-        ).fetchone() is not None
+    chat_id = int(chat_id)
 
-        conn.execute("""
-            INSERT INTO users (chat_id, first_name, username)
-            VALUES (?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                first_name=excluded.first_name,
-                username=excluded.username
-        """, (chat_id, first_name or "", username or ""))
+    with _memory_lock:
+        is_new = chat_id not in USERS
 
-        conn.commit()
-        return not exists
-    finally:
-        conn.close()
+        USERS[chat_id] = {
+            "chat_id": chat_id,
+            "first_name": first_name or "",
+            "username": username or "",
+            "is_blocked": USERS.get(chat_id, {}).get("is_blocked", False),
+        }
+
+        return is_new
 
 
 def is_user_blocked(chat_id):
-    conn = get_db()
-    try:
-        row = conn.execute(
-            "SELECT is_blocked FROM users WHERE chat_id=?",
-            (chat_id,),
-        ).fetchone()
-        return bool(row and row["is_blocked"])
-    finally:
-        conn.close()
+    with _memory_lock:
+        user = USERS.get(int(chat_id))
+        return bool(user and user["is_blocked"])
 
 
 def block_user(chat_id):
-    conn = get_db()
-    try:
-        cur = conn.execute(
-            "UPDATE users SET is_blocked=1 WHERE chat_id=?",
-            (chat_id,),
-        )
-        conn.commit()
-        return cur.rowcount > 0
-    finally:
-        conn.close()
+    with _memory_lock:
+        user = USERS.get(int(chat_id))
+
+        if not user:
+            return False
+
+        user["is_blocked"] = True
+        return True
 
 
 def get_all_users():
-    conn = get_db()
-    try:
-        return conn.execute("""
-            SELECT chat_id, first_name, username, is_blocked
-            FROM users
-            ORDER BY chat_id
-        """).fetchall()
-    finally:
-        conn.close()
+    with _memory_lock:
+        return [
+            dict(user)
+            for user in sorted(
+                USERS.values(),
+                key=lambda item: item["chat_id"]
+            )
+        ]
 
 
 # ============================================================
-# Daily download quota: 20 successful downloads per Tehran day
+# Daily download quota: 20 per Tehran day
 # ============================================================
 
 def _today_tehran():
@@ -209,73 +124,42 @@ def _today_tehran():
 
 def get_free_remaining(chat_id):
     today = _today_tehran()
-    conn = get_db()
-    try:
-        row = conn.execute("""
-            SELECT count
-            FROM daily_limits
-            WHERE chat_id=? AND usage_date=?
-        """, (chat_id, today)).fetchone()
 
-        used = int(row["count"]) if row else 0
+    with _memory_lock:
+        used = DAILY_LIMITS.get((int(chat_id), today), 0)
         return max(0, FREE_LIMIT - used)
-    finally:
-        conn.close()
 
 
 def try_consume_daily(chat_id):
     """
-    Atomically reserve one daily download.
-    This prevents parallel messages from exceeding the daily limit.
+    Reserve one download atomically.
+    Prevents parallel requests from exceeding the daily limit.
     """
+    chat_id = int(chat_id)
     today = _today_tehran()
-    conn = get_db()
+    key = (chat_id, today)
 
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-
-        row = conn.execute("""
-            SELECT count
-            FROM daily_limits
-            WHERE chat_id=? AND usage_date=?
-        """, (chat_id, today)).fetchone()
-
-        used = int(row["count"]) if row else 0
+    with _memory_lock:
+        used = DAILY_LIMITS.get(key, 0)
 
         if used >= FREE_LIMIT:
-            conn.rollback()
             return False
 
-        conn.execute("""
-            INSERT INTO daily_limits (chat_id, usage_date, count)
-            VALUES (?, ?, 1)
-            ON CONFLICT(chat_id, usage_date)
-            DO UPDATE SET count=count+1
-        """, (chat_id, today))
-
-        conn.commit()
+        DAILY_LIMITS[key] = used + 1
         return True
-
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def refund_daily_usage(chat_id):
-    """Return a reserved quota unit when download/upload fails."""
+    """Return one reserved download to the user's quota."""
+    chat_id = int(chat_id)
     today = _today_tehran()
-    conn = get_db()
-    try:
-        conn.execute("""
-            UPDATE daily_limits
-            SET count=CASE WHEN count > 0 THEN count-1 ELSE 0 END
-            WHERE chat_id=? AND usage_date=?
-        """, (chat_id, today))
-        conn.commit()
-    finally:
-        conn.close()
+    key = (chat_id, today)
+
+    with _memory_lock:
+        used = DAILY_LIMITS.get(key, 0)
+
+        if used > 0:
+            DAILY_LIMITS[key] = used - 1
 
 
 # ============================================================
@@ -283,31 +167,31 @@ def refund_daily_usage(chat_id):
 # ============================================================
 
 def log_download(chat_id, url):
-    conn = get_db()
-    try:
-        conn.execute(
-            "INSERT INTO user_activity (chat_id, url) VALUES (?, ?)",
-            (chat_id, url),
-        )
-        conn.commit()
-    except Exception as exc:
-        print(f"[LOG DOWNLOAD FAIL] {exc}", flush=True)
-    finally:
-        conn.close()
+    record = {
+        "chat_id": int(chat_id),
+        "url": url or "",
+        "action_time": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with _memory_lock:
+        USER_ACTIVITY.append(record)
+
+        if len(USER_ACTIVITY) > MAX_ACTIVITY_LOGS:
+            del USER_ACTIVITY[:-MAX_ACTIVITY_LOGS]
 
 
 def log_message(chat_id, message_text):
-    conn = get_db()
-    try:
-        conn.execute(
-            "INSERT INTO messages_log (chat_id, message_text) VALUES (?, ?)",
-            (chat_id, message_text),
-        )
-        conn.commit()
-    except Exception as exc:
-        print(f"[LOG MSG FAIL] {exc}", flush=True)
-    finally:
-        conn.close()
+    record = {
+        "chat_id": int(chat_id),
+        "message_text": (message_text or "")[:500],
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with _memory_lock:
+        MESSAGES_LOG.append(record)
+
+        if len(MESSAGES_LOG) > MAX_MESSAGE_LOGS:
+            del MESSAGES_LOG[:-MAX_MESSAGE_LOGS]
 
 
 # ============================================================
@@ -315,48 +199,53 @@ def log_message(chat_id, message_text):
 # ============================================================
 
 def save_admin_broadcast(chat_id, message_id, kind):
-    conn = get_db()
-    try:
-        conn.execute("""
-            INSERT INTO admin_broadcasts (chat_id, message_id, kind)
-            VALUES (?, ?, ?)
-        """, (chat_id, message_id, kind))
-        conn.commit()
-    finally:
-        conn.close()
+    record = {
+        "chat_id": int(chat_id),
+        "message_id": int(message_id),
+        "kind": kind,
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with _memory_lock:
+        ADMIN_BROADCASTS.append(record)
+
+        if len(ADMIN_BROADCASTS) > MAX_BROADCAST_LOGS:
+            del ADMIN_BROADCASTS[:-MAX_BROADCAST_LOGS]
 
 
 def get_admin_broadcasts(kind=None, chat_id=None):
-    conn = get_db()
-    try:
-        if kind == "all":
-            rows = conn.execute("""
-                SELECT chat_id, message_id
-                FROM admin_broadcasts
-                WHERE kind='all'
-                ORDER BY sent_at DESC
-            """).fetchall()
-        elif chat_id is not None:
-            rows = conn.execute("""
-                SELECT chat_id, message_id
-                FROM admin_broadcasts
-                WHERE chat_id=?
-                ORDER BY sent_at DESC
-            """, (chat_id,)).fetchall()
-        else:
-            rows = conn.execute("""
-                SELECT chat_id, message_id
-                FROM admin_broadcasts
-                ORDER BY sent_at DESC
-            """).fetchall()
+    with _memory_lock:
+        records = list(ADMIN_BROADCASTS)
 
-        return [(r["chat_id"], r["message_id"]) for r in rows]
-    finally:
-        conn.close()
+    if kind == "all":
+        records = [
+            item for item in records
+            if item["kind"] == "all"
+        ]
+
+    if chat_id is not None:
+        records = [
+            item for item in records
+            if item["chat_id"] == int(chat_id)
+        ]
+
+    records.sort(
+        key=lambda item: item["sent_at"],
+        reverse=True,
+    )
+
+    return [
+        (item["chat_id"], item["message_id"])
+        for item in records
+    ]
 
 
 def delete_admin_broadcasts(kind=None, chat_id=None):
-    targets = get_admin_broadcasts(kind=kind, chat_id=chat_id)
+    targets = get_admin_broadcasts(
+        kind=kind,
+        chat_id=chat_id,
+    )
+
     deleted = 0
     failed = 0
 
@@ -366,47 +255,63 @@ def delete_admin_broadcasts(kind=None, chat_id=None):
             chat_id=target_chat_id,
             message_id=message_id,
         )
+
         if result.get("ok"):
             deleted += 1
         else:
             failed += 1
 
-    conn = get_db()
-    try:
+    # مشابه نسخه قبلی: پس از تلاش برای حذف،
+    # سوابق مربوط به درخواست حذف‌شده پاک می‌شوند.
+    with _memory_lock:
         if kind == "all":
-            conn.execute("DELETE FROM admin_broadcasts WHERE kind='all'")
+            ADMIN_BROADCASTS[:] = [
+                item for item in ADMIN_BROADCASTS
+                if item["kind"] != "all"
+            ]
+
         elif chat_id is not None:
-            conn.execute(
-                "DELETE FROM admin_broadcasts WHERE chat_id=?",
-                (chat_id,),
-            )
-        conn.commit()
-    finally:
-        conn.close()
+            target_id = int(chat_id)
+            ADMIN_BROADCASTS[:] = [
+                item for item in ADMIN_BROADCASTS
+                if item["chat_id"] != target_id
+            ]
 
     return deleted, failed
 
 
 def broadcast_to_all(message_text):
     users = get_all_users()
+
     sent = 0
     failed = 0
 
-    for row in users:
-        chat_id = row["chat_id"]
+    for user in users:
+        chat_id = user["chat_id"]
 
-        if row["is_blocked"]:
+        if user["is_blocked"]:
             continue
 
         result = send(chat_id, message_text)
 
         if result.get("ok"):
-            message_id = result.get("result", {}).get("message_id")
+            message_id = (
+                result.get("result", {}).get("message_id")
+            )
+
             if message_id:
                 try:
-                    save_admin_broadcast(chat_id, message_id, "all")
+                    save_admin_broadcast(
+                        chat_id,
+                        message_id,
+                        "all",
+                    )
                 except Exception as exc:
-                    print(f"[BROADCAST LOG FAIL] {exc}", flush=True)
+                    print(
+                        f"[BROADCAST LOG FAIL] {exc}",
+                        flush=True,
+                    )
+
             sent += 1
         else:
             failed += 1
@@ -420,56 +325,82 @@ def send_to_one(chat_id, message_text):
     result = send(chat_id, message_text)
 
     if result.get("ok"):
-        message_id = result.get("result", {}).get("message_id")
+        message_id = (
+            result.get("result", {}).get("message_id")
+        )
+
         if message_id:
-            save_admin_broadcast(chat_id, message_id, "single")
+            save_admin_broadcast(
+                chat_id,
+                message_id,
+                "single",
+            )
+
         return True
 
     return False
 
 
 def factor_last_24h(chat_id):
+    target_id = int(chat_id)
     since = datetime.now(timezone.utc) - timedelta(hours=24)
 
-    conn = get_db()
-    try:
-        downloads = conn.execute("""
-            SELECT url, action_time
-            FROM user_activity
-            WHERE chat_id=? AND action_time >= ?
-            ORDER BY action_time DESC
-        """, (chat_id, since.isoformat())).fetchall()
+    with _memory_lock:
+        downloads = [
+            dict(item)
+            for item in USER_ACTIVITY
+            if item["chat_id"] == target_id
+            and datetime.fromisoformat(
+                item["action_time"]
+            ) >= since
+        ]
 
-        messages = conn.execute("""
-            SELECT message_text, sent_at
-            FROM messages_log
-            WHERE chat_id=? AND sent_at >= ?
-            ORDER BY sent_at DESC
-        """, (chat_id, since.isoformat())).fetchall()
-    finally:
-        conn.close()
+        messages = [
+            dict(item)
+            for item in MESSAGES_LOG
+            if item["chat_id"] == target_id
+            and datetime.fromisoformat(
+                item["sent_at"]
+            ) >= since
+        ]
+
+    downloads.sort(
+        key=lambda item: item["action_time"],
+        reverse=True,
+    )
+
+    messages.sort(
+        key=lambda item: item["sent_at"],
+        reverse=True,
+    )
 
     def fmt(value):
         try:
-            if isinstance(value, str):
-                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            else:
-                dt = value
+            dt = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M")
+
+            return dt.astimezone(TEHRAN).strftime(
+                "%Y-%m-%d %H:%M"
+            )
         except Exception:
             return str(value)
 
     lines = [
-        f"📊 فعالیت ۲۴ ساعت اخیر کاربر {chat_id}",
+        f"📊 فعالیت ۲۴ ساعت اخیر کاربر {target_id}",
         "───────────────",
         f"📥 دانلودها ({len(downloads)}):",
     ]
 
     if downloads:
-        for row in downloads:
-            lines.append(f"• {fmt(row['action_time'])} — {(row['url'] or '')[:60]}")
+        for item in downloads:
+            lines.append(
+                f"• {fmt(item['action_time'])} — "
+                f"{item['url'][:60]}"
+            )
     else:
         lines.append("• بدون دانلود")
 
@@ -479,15 +410,15 @@ def factor_last_24h(chat_id):
     ])
 
     if messages:
-        for row in messages:
+        for item in messages:
             lines.append(
-                f"• {fmt(row['sent_at'])} — {(row['message_text'] or '')[:60]}"
+                f"• {fmt(item['sent_at'])} — "
+                f"{item['message_text'][:60]}"
             )
     else:
         lines.append("• بدون پیام")
 
     return "\n".join(lines)
-
 
 # ============================================================
 # Soroush API
@@ -1006,21 +937,18 @@ def health_check():
 # ============================================================
 
 def handle_message(chat_id, text, message_id, chat_meta):
-    try:
-        is_new = save_user(
-            chat_id,
-            chat_meta.get("first_name", ""),
-            chat_meta.get("username", ""),
-        )
-    except Exception as exc:
-        print(f"[SAVE USER FAIL] {exc}", flush=True)
-        is_new = False
+    is_new = save_user(
+    chat_id,
+    chat_meta.get("first_name", ""),
+    chat_meta.get("username", ""),
+)
 
-    try:
-        if is_user_blocked(chat_id):
-            return
-    except Exception as exc:
-        print(f"[BLOCK CHECK FAIL] {exc}", flush=True)
+if is_user_blocked(chat_id):
+    return
+
+# ثبت پیام کاربر برای گزارش مدیریتی
+if text and not text.startswith("/"):
+    log_message(chat_id, text)
 
     # Instagram links are handled before ordinary menu messages.
     if is_instagram_url(text):
@@ -1376,7 +1304,6 @@ if __name__ == "__main__":
             "FASTSAVER_API_KEY environment variable is missing."
         )
 
-    init_db()
 
     threading.Thread(
         target=bot_loop,
