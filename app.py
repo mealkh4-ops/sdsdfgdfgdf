@@ -941,13 +941,13 @@ def handle_message(chat_id, text, message_id, chat_meta):
     chat_id,
     chat_meta.get("first_name", ""),
     chat_meta.get("username", ""),
-)
+    )
 
-if is_user_blocked(chat_id):
+    if is_user_blocked(chat_id):
     
 # ثبت پیام کاربر برای گزارش مدیریتی
-if text and not text.startswith("/"):
-    log_message(chat_id, text)
+    if text and not text.startswith("/"):
+        log_message(chat_id, text)
 
     # Instagram links are handled before ordinary menu messages.
     if is_instagram_url(text):
