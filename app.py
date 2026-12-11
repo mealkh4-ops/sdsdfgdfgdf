@@ -2,941 +2,1392 @@ import os
 import re
 import time
 import threading
+import sqlite3
 import requests
 import tempfile
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
+
 import jdatetime
+from zoneinfo import ZoneInfo
 from flask import Flask
-import psycopg2
-from psycopg2 import pool as pg_pool
 from persian_text_guard import ProfanityFilter, WordList
 
-# ================== تنظیمات ==================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "70956629:jvLERRmmQGU4FxpB4G3pl12fPynPElOSpaE")
+
+# ============================================================
+# Configuration
+# ============================================================
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "18351322"))
+
 API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 
-FASTSAVER_API_KEY = os.environ.get("FASTSAVER_API_KEY", "fs_sk_8h1x6d2s5o4o2s7k7m1u6t3h2q4i")
+FASTSAVER_API_KEY = os.environ.get("FASTSAVER_API_KEY", "").strip()
 FASTSAVER_ENDPOINT = "https://api.fastsaver.io/v1/fetch"
 
-FREE_LIMIT = 5
-DATABASE_URL = os.environ.get("DATABASE_URL")
+# Render Persistent Disk mount path should be /var/data.
+# Set DATABASE_PATH=/var/data/bot.db in Render environment variables.
+DATABASE_PATH = os.environ.get("DATABASE_PATH", "/var/data/bot.db")
+
+FREE_LIMIT = 20
+TEHRAN = ZoneInfo("Asia/Tehran")
 
 app = Flask(__name__)
 profanity_filter = ProfanityFilter(WordList.persian_default())
 
-# ================== HTTP Sessions ==================
+
+# ============================================================
+# HTTP sessions
+# ============================================================
+
 _session = requests.Session()
 _session.headers.update({"Connection": "keep-alive"})
 
 _media_session = requests.Session()
 _media_session.headers.update({"Connection": "keep-alive"})
 
-# ================== DB Pool ==================
-_db_pool = None
-_pool_lock = threading.Lock()
 
-_DB_CONCURRENCY = 4
-_db_semaphore = threading.BoundedSemaphore(_DB_CONCURRENCY)
+# ============================================================
+# SQLite
+# ============================================================
 
-_db_stats = {"acquired": 0, "released": 0, "errors": 0}
-_db_stats_lock = threading.Lock()
+_db_init_lock = threading.Lock()
+_db_initialized = False
 
-def _bump(key):
-    with _db_stats_lock:
-        _db_stats[key] += 1
 
-def _init_pool():
-    global _db_pool
-    with _pool_lock:
-        if _db_pool is not None:
+def get_db():
+    """Create a short-lived SQLite connection for one operation."""
+    conn = sqlite3.connect(
+        DATABASE_PATH,
+        timeout=30,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db():
+    global _db_initialized
+
+    with _db_init_lock:
+        if _db_initialized:
             return
-        if not DATABASE_URL:
-            raise Exception("DATABASE_URL is not set!")
-        _db_pool = pg_pool.ThreadedConnectionPool(
-            minconn=2,
-            maxconn=_DB_CONCURRENCY + 4,
-            dsn=DATABASE_URL,
-            sslmode='require',
-            keepalives=1,
-            keepalives_idle=20,
-            keepalives_interval=5,
-            keepalives_count=3,
-            connect_timeout=10,
+
+        parent = os.path.dirname(DATABASE_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        conn = get_db()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS users (
+                    chat_id INTEGER PRIMARY KEY,
+                    first_name TEXT,
+                    username TEXT,
+                    is_blocked INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_limits (
+                    chat_id INTEGER NOT NULL,
+                    usage_date TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_id, usage_date),
+                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_activity (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    url TEXT,
+                    action_time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS messages_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    message_text TEXT,
+                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (chat_id) REFERENCES users(chat_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS admin_broadcasts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER,
+                    message_id INTEGER,
+                    kind TEXT,
+                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_activity_chat_time
+                ON user_activity(chat_id, action_time DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_msg_chat_time
+                ON messages_log(chat_id, sent_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_broadcast_kind_time
+                ON admin_broadcasts(kind, sent_at DESC);
+            """)
+            conn.commit()
+            _db_initialized = True
+        finally:
+            conn.close()
+
+
+def save_user(chat_id, first_name, username):
+    conn = get_db()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM users WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone() is not None
+
+        conn.execute("""
+            INSERT INTO users (chat_id, first_name, username)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                first_name=excluded.first_name,
+                username=excluded.username
+        """, (chat_id, first_name or "", username or ""))
+
+        conn.commit()
+        return not exists
+    finally:
+        conn.close()
+
+
+def is_user_blocked(chat_id):
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT is_blocked FROM users WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        return bool(row and row["is_blocked"])
+    finally:
+        conn.close()
+
+
+def block_user(chat_id):
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "UPDATE users SET is_blocked=1 WHERE chat_id=?",
+            (chat_id,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_all_users():
+    conn = get_db()
+    try:
+        return conn.execute("""
+            SELECT chat_id, first_name, username, is_blocked
+            FROM users
+            ORDER BY chat_id
+        """).fetchall()
+    finally:
+        conn.close()
+
+
+# ============================================================
+# Daily download quota: 20 successful downloads per Tehran day
+# ============================================================
+
+def _today_tehran():
+    return datetime.now(TEHRAN).date().isoformat()
+
+
+def get_free_remaining(chat_id):
+    today = _today_tehran()
+    conn = get_db()
+    try:
+        row = conn.execute("""
+            SELECT count
+            FROM daily_limits
+            WHERE chat_id=? AND usage_date=?
+        """, (chat_id, today)).fetchone()
+
+        used = int(row["count"]) if row else 0
+        return max(0, FREE_LIMIT - used)
+    finally:
+        conn.close()
+
+
+def try_consume_daily(chat_id):
+    """
+    Atomically reserve one daily download.
+    This prevents parallel messages from exceeding the daily limit.
+    """
+    today = _today_tehran()
+    conn = get_db()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        row = conn.execute("""
+            SELECT count
+            FROM daily_limits
+            WHERE chat_id=? AND usage_date=?
+        """, (chat_id, today)).fetchone()
+
+        used = int(row["count"]) if row else 0
+
+        if used >= FREE_LIMIT:
+            conn.rollback()
+            return False
+
+        conn.execute("""
+            INSERT INTO daily_limits (chat_id, usage_date, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(chat_id, usage_date)
+            DO UPDATE SET count=count+1
+        """, (chat_id, today))
+
+        conn.commit()
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def refund_daily_usage(chat_id):
+    """Return a reserved quota unit when download/upload fails."""
+    today = _today_tehran()
+    conn = get_db()
+    try:
+        conn.execute("""
+            UPDATE daily_limits
+            SET count=CASE WHEN count > 0 THEN count-1 ELSE 0 END
+            WHERE chat_id=? AND usage_date=?
+        """, (chat_id, today))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ============================================================
+# Activity and message logs
+# ============================================================
+
+def log_download(chat_id, url):
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO user_activity (chat_id, url) VALUES (?, ?)",
+            (chat_id, url),
+        )
+        conn.commit()
+    except Exception as exc:
+        print(f"[LOG DOWNLOAD FAIL] {exc}", flush=True)
+    finally:
+        conn.close()
+
+
+def log_message(chat_id, message_text):
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO messages_log (chat_id, message_text) VALUES (?, ?)",
+            (chat_id, message_text),
+        )
+        conn.commit()
+    except Exception as exc:
+        print(f"[LOG MSG FAIL] {exc}", flush=True)
+    finally:
+        conn.close()
+
+
+# ============================================================
+# Admin broadcast history
+# ============================================================
+
+def save_admin_broadcast(chat_id, message_id, kind):
+    conn = get_db()
+    try:
+        conn.execute("""
+            INSERT INTO admin_broadcasts (chat_id, message_id, kind)
+            VALUES (?, ?, ?)
+        """, (chat_id, message_id, kind))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_admin_broadcasts(kind=None, chat_id=None):
+    conn = get_db()
+    try:
+        if kind == "all":
+            rows = conn.execute("""
+                SELECT chat_id, message_id
+                FROM admin_broadcasts
+                WHERE kind='all'
+                ORDER BY sent_at DESC
+            """).fetchall()
+        elif chat_id is not None:
+            rows = conn.execute("""
+                SELECT chat_id, message_id
+                FROM admin_broadcasts
+                WHERE chat_id=?
+                ORDER BY sent_at DESC
+            """, (chat_id,)).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT chat_id, message_id
+                FROM admin_broadcasts
+                ORDER BY sent_at DESC
+            """).fetchall()
+
+        return [(r["chat_id"], r["message_id"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def delete_admin_broadcasts(kind=None, chat_id=None):
+    targets = get_admin_broadcasts(kind=kind, chat_id=chat_id)
+    deleted = 0
+    failed = 0
+
+    for target_chat_id, message_id in targets:
+        result = api(
+            "deleteMessage",
+            chat_id=target_chat_id,
+            message_id=message_id,
+        )
+        if result.get("ok"):
+            deleted += 1
+        else:
+            failed += 1
+
+    conn = get_db()
+    try:
+        if kind == "all":
+            conn.execute("DELETE FROM admin_broadcasts WHERE kind='all'")
+        elif chat_id is not None:
+            conn.execute(
+                "DELETE FROM admin_broadcasts WHERE chat_id=?",
+                (chat_id,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return deleted, failed
+
+
+def broadcast_to_all(message_text):
+    users = get_all_users()
+    sent = 0
+    failed = 0
+
+    for row in users:
+        chat_id = row["chat_id"]
+
+        if row["is_blocked"]:
+            continue
+
+        result = send(chat_id, message_text)
+
+        if result.get("ok"):
+            message_id = result.get("result", {}).get("message_id")
+            if message_id:
+                try:
+                    save_admin_broadcast(chat_id, message_id, "all")
+                except Exception as exc:
+                    print(f"[BROADCAST LOG FAIL] {exc}", flush=True)
+            sent += 1
+        else:
+            failed += 1
+
+        time.sleep(0.05)
+
+    return sent, failed
+
+
+def send_to_one(chat_id, message_text):
+    result = send(chat_id, message_text)
+
+    if result.get("ok"):
+        message_id = result.get("result", {}).get("message_id")
+        if message_id:
+            save_admin_broadcast(chat_id, message_id, "single")
+        return True
+
+    return False
+
+
+def factor_last_24h(chat_id):
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+
+    conn = get_db()
+    try:
+        downloads = conn.execute("""
+            SELECT url, action_time
+            FROM user_activity
+            WHERE chat_id=? AND action_time >= ?
+            ORDER BY action_time DESC
+        """, (chat_id, since.isoformat())).fetchall()
+
+        messages = conn.execute("""
+            SELECT message_text, sent_at
+            FROM messages_log
+            WHERE chat_id=? AND sent_at >= ?
+            ORDER BY sent_at DESC
+        """, (chat_id, since.isoformat())).fetchall()
+    finally:
+        conn.close()
+
+    def fmt(value):
+        try:
+            if isinstance(value, str):
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            else:
+                dt = value
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return str(value)
+
+    lines = [
+        f"📊 فعالیت ۲۴ ساعت اخیر کاربر {chat_id}",
+        "───────────────",
+        f"📥 دانلودها ({len(downloads)}):",
+    ]
+
+    if downloads:
+        for row in downloads:
+            lines.append(f"• {fmt(row['action_time'])} — {(row['url'] or '')[:60]}")
+    else:
+        lines.append("• بدون دانلود")
+
+    lines.extend([
+        "───────────────",
+        f"✍️ پیام‌های ثبت‌شده ({len(messages)}):",
+    ])
+
+    if messages:
+        for row in messages:
+            lines.append(
+                f"• {fmt(row['sent_at'])} — {(row['message_text'] or '')[:60]}"
+            )
+    else:
+        lines.append("• بدون پیام")
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# Soroush API
+# ============================================================
+
+def api(method, timeout=60, **params):
+    if not BOT_TOKEN:
+        print("[CONFIG ERROR] BOT_TOKEN is not configured.", flush=True)
+        return {"ok": False, "description": "BOT_TOKEN is not configured"}
+
+    try:
+        response = _session.post(
+            f"{API_BASE}/{method}",
+            json=params,
+            timeout=timeout,
+        )
+        return response.json()
+    except Exception as exc:
+        print(f"[API ERROR] {method}: {exc}", flush=True)
+        return {"ok": False, "description": str(exc)}
+
+
+def send(chat_id, message_text, reply_to=None, keyboard=None):
+    params = {
+        "chat_id": chat_id,
+        "text": message_text,
+    }
+
+    if reply_to:
+        params["reply_to_message_id"] = reply_to
+
+    if keyboard:
+        params["reply_markup"] = keyboard
+
+    return api("sendMessage", **params)
+
+
+def delete_message(chat_id, message_id):
+    if not message_id:
+        return {"ok": False}
+
+    return api(
+        "deleteMessage",
+        chat_id=chat_id,
+        message_id=message_id,
+    )
+
+
+def send_video(chat_id, video_path, caption=None, reply_to=None):
+    url = f"{API_BASE}/sendVideo"
+
+    try:
+        with open(video_path, "rb") as file_obj:
+            files = {"video": file_obj}
+            data = {"chat_id": chat_id}
+
+            if caption:
+                # Telegram/Soroush-style media captions are commonly limited.
+                data["caption"] = caption[:1000]
+
+            if reply_to:
+                data["reply_to_message_id"] = reply_to
+
+            response = _media_session.post(
+                url,
+                data=data,
+                files=files,
+                timeout=180,
+            )
+            return response.json()
+
+    except Exception as exc:
+        print(f"[SEND VIDEO ERROR] {exc}", flush=True)
+        return {"ok": False, "description": str(exc)}
+
+
+def send_photo(chat_id, photo_path, caption=None, reply_to=None):
+    url = f"{API_BASE}/sendPhoto"
+
+    try:
+        with open(photo_path, "rb") as file_obj:
+            files = {"photo": file_obj}
+            data = {"chat_id": chat_id}
+
+            if caption:
+                data["caption"] = caption[:1000]
+
+            if reply_to:
+                data["reply_to_message_id"] = reply_to
+
+            response = _media_session.post(
+                url,
+                data=data,
+                files=files,
+                timeout=120,
+            )
+            return response.json()
+
+    except Exception as exc:
+        print(f"[SEND PHOTO ERROR] {exc}", flush=True)
+        return {"ok": False, "description": str(exc)}
+
+
+# ============================================================
+# Date and greeting
+# ============================================================
+
+def iran_datetime_str():
+    now = datetime.now(TEHRAN)
+    jalali_now = jdatetime.datetime.fromgregorian(datetime=now)
+    return jalali_now.strftime("%A %d %B %Y  -  %H:%M:%S")
+
+
+def greeting_time():
+    hour = datetime.now(TEHRAN).hour
+
+    if 5 <= hour < 12:
+        return "صبح بخیر"
+    if 12 <= hour < 17:
+        return "ظهر بخیر"
+    if 17 <= hour < 21:
+        return "عصر بخیر"
+    return "شب بخیر"
+
+
+# ============================================================
+# Price lookup with cache
+# ============================================================
+
+_price_cache = {"data": None, "ts": 0}
+_price_lock = threading.Lock()
+
+
+def get_prices():
+    now_ts = time.time()
+
+    with _price_lock:
+        if (
+            _price_cache["data"]
+            and now_ts - _price_cache["ts"] < 60
+        ):
+            return _price_cache["data"]
+
+    try:
+        response = _session.get(
+            "https://call1.tgju.org/ajax.json",
+            timeout=8,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        current = response.json().get("current", {})
+
+        def find(*keys):
+            for key in keys:
+                value = current.get(key, {}).get("p", "")
+                if value and value != "0":
+                    return value
+            return "—"
+
+        text = (
+            "💰 قیمت‌های لحظه‌ای\n"
+            "───────────────\n"
+            f"💵 دلار: {find('price_dollar_rl', 'dollar_rl')} ریال\n"
+            "───────────────\n"
+            f"🥇 گرم طلا: {find('geram18')} ریال\n"
+            f"🪙 سکه: {find('sekee', 'sekke_emami')} ریال\n"
+            f"🪙 نیم: {find('nim', 'sekke_nim')} ریال\n"
+            f"🪙 ربع: {find('rob', 'sekke_rob')} ریال\n"
+            "───────────────\n"
+            f"🕐 {iran_datetime_str()}"
         )
 
-def _safe_putconn(conn, close=False):
-    if conn is None:
-        return
+        with _price_lock:
+            _price_cache["data"] = text
+            _price_cache["ts"] = now_ts
+
+        return text
+
+    except Exception as exc:
+        print(f"[PRICE ERROR] {exc}", flush=True)
+        return "⚠️ دریافت قیمت‌ها در حال حاضر امکان‌پذیر نیست."
+
+
+# ============================================================
+# Instagram URL detection
+# ============================================================
+
+_INSTA_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?instagram\.com/"
+    r"(?:reel|reels|p|tv|stories)/",
+    re.IGNORECASE,
+)
+
+_INSTA_LINK_RE = re.compile(
+    r"https?://[^\s<>]+?instagram\.com/"
+    r"(?:reel|reels|p|tv|stories)/[^\s<>]+",
+    re.IGNORECASE,
+)
+
+
+def is_instagram_url(text):
+    return bool(_INSTA_RE.search(text or ""))
+
+
+def extract_instagram_links(text):
+    links = []
+
+    for match in _INSTA_LINK_RE.finditer(text or ""):
+        link = match.group(0).rstrip(".,!?،؛)]}>\"'")
+        if link and link not in links:
+            links.append(link)
+
+    if not links and is_instagram_url(text):
+        cleaned = (text or "").strip().rstrip(".,!?،؛)]}>\"'")
+        if cleaned.startswith("http"):
+            links.append(cleaned)
+
+    return links
+
+
+# ============================================================
+# Instagram download and upload
+# ============================================================
+
+def download_and_send_instagram(chat_id, url, reply_to=None):
+    """
+    Download media from FastSaver and upload it to Soroush.
+    The temporary 'in progress' message is deleted in finally.
+    Returns True if at least one media item was sent successfully.
+    """
+    temp_files = []
+    progress_message_id = None
+    sent_any = False
+
     try:
-        _db_pool.putconn(conn, close=close)
-        _bump("released")
-    except Exception as e:
-        print(f"[POOL PUT FAIL] {e}", flush=True)
+        progress_result = send(
+            chat_id,
+            "📥 در حال دریافت و ارسال محتوا...",
+            reply_to,
+        )
+
+        if progress_result.get("ok"):
+            progress_message_id = (
+                progress_result.get("result", {}).get("message_id")
+            )
+
+        response = _session.get(
+            FASTSAVER_ENDPOINT,
+            params={"url": url},
+            headers={"X-Api-Key": FASTSAVER_API_KEY},
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("ok"):
+            error = data.get(
+                "detail",
+                data.get("error", "خطای ناشناخته در دریافت محتوا"),
+            )
+            send(chat_id, f"⚠️ {error}", reply_to)
+            return None
+
+        media_type = data.get("type", "")
+        general_caption = (
+            data.get("caption")
+            or data.get("title")
+            or ""
+        )
+
+        items = []
+
+        if media_type == "album":
+            for index, item in enumerate(data.get("items", [])):
+                download_url = item.get("download_url")
+                if not download_url:
+                    continue
+
+                item_caption = item.get("caption") or ""
+                if not item_caption and index == 0:
+                    item_caption = general_caption
+
+                items.append((
+                    download_url,
+                    item.get("type", "video"),
+                    item_caption,
+                ))
+
+        elif media_type in ("video", "image"):
+            download_url = data.get("download_url")
+            if download_url:
+                items.append((
+                    download_url,
+                    media_type,
+                    general_caption,
+                ))
+
+        if not items:
+            send(chat_id, "⚠️ محتوایی برای این لینک پیدا نشد.", reply_to)
+            return None
+
+        for download_url, item_type, caption in items:
+            is_video = item_type == "video"
+            suffix = ".mp4" if is_video else ".jpg"
+
+            with tempfile.NamedTemporaryFile(
+                suffix=suffix,
+                delete=False,
+            ) as temp_file:
+                temp_path = temp_file.name
+
+            temp_files.append(temp_path)
+
+            media_response = _media_session.get(
+                download_url,
+                stream=True,
+                timeout=(15, 180),
+            )
+            try:
+                media_response.raise_for_status()
+
+                with open(temp_path, "wb") as output_file:
+                    for chunk in media_response.iter_content(
+                        chunk_size=1024 * 128
+                    ):
+                        if chunk:
+                            output_file.write(chunk)
+            finally:
+                media_response.close()
+
+            if os.path.getsize(temp_path) == 0:
+                print("[MEDIA ERROR] Downloaded file is empty.", flush=True)
+                continue
+
+            if is_video:
+                result = send_video(
+                    chat_id,
+                    temp_path,
+                    caption=caption or None,
+                    reply_to=reply_to,
+                )
+            else:
+                result = send_photo(
+                    chat_id,
+                    temp_path,
+                    caption=caption or None,
+                    reply_to=reply_to,
+                )
+
+            if result.get("ok"):
+                sent_any = True
+            else:
+                print(
+                    f"[SEND MEDIA FAILED] {result}",
+                    flush=True,
+                )
+
+        return True if sent_any else None
+
+    except requests.exceptions.Timeout:
+        send(chat_id, "⚠️ زمان دریافت محتوا به پایان رسید.", reply_to)
+        return None
+
+    except requests.exceptions.RequestException as exc:
+        print(f"[FASTSAVER NETWORK ERROR] {exc}", flush=True)
+        send(chat_id, "⚠️ خطا در ارتباط با سرویس دریافت محتوا.", reply_to)
+        return None
+
+    except Exception as exc:
+        print(f"[INSTAGRAM ERROR] {exc}", flush=True)
+        send(
+            chat_id,
+            "⚠️ هنگام دریافت یا ارسال محتوا خطایی رخ داد.",
+            reply_to,
+        )
+        return None
+
+    finally:
+        if progress_message_id:
+            try:
+                delete_message(chat_id, progress_message_id)
+            except Exception as exc:
+                print(f"[PROGRESS DELETE ERROR] {exc}", flush=True)
+
+        for file_path in temp_files:
+            try:
+                if os.path.exists(file_path):
+                    os.unlink(file_path)
+            except Exception as exc:
+                print(f"[TEMP FILE DELETE ERROR] {exc}", flush=True)
+
+
+def process_instagram(chat_id, url, msg_id):
+    reserved = False
+
+    try:
+        if not try_consume_daily(chat_id):
+            remaining = get_free_remaining(chat_id)
+            send(
+                chat_id,
+                "⛔ سهمیه دانلود امروز شما تمام شده است.\n\n"
+                f"🔋 محدودیت روزانه: {FREE_LIMIT} دانلود\n"
+                "🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.",
+                msg_id,
+                MAIN_MENU,
+            )
+            return
+
+        reserved = True
+
+        success = download_and_send_instagram(
+            chat_id,
+            url,
+            msg_id,
+        )
+
+        if success:
+            log_download(chat_id, url)
+            remaining = get_free_remaining(chat_id)
+
+            send(
+                chat_id,
+                "✅ دریافت و ارسال محتوا با موفقیت انجام شد.\n\n"
+                f"🔋 سهمیه باقی‌مانده امروز: {remaining} از {FREE_LIMIT}",
+                msg_id,
+                MAIN_MENU,
+            )
+            reserved = False
+
+        else:
+            refund_daily_usage(chat_id)
+            reserved = False
+
+            send(
+                chat_id,
+                "⚠️ دریافت یا ارسال محتوا ناموفق بود.\n"
+                "سهمیه دانلود شما کسر نشد.\n\n"
+                "🔁 لطفاً دوباره تلاش کنید.",
+                msg_id,
+                MAIN_MENU,
+            )
+
+    except Exception as exc:
+        print(f"[PROCESS INSTA ERROR] {exc}", flush=True)
+
+        if reserved:
+            try:
+                refund_daily_usage(chat_id)
+            except Exception as refund_exc:
+                print(f"[QUOTA REFUND ERROR] {refund_exc}", flush=True)
+
         try:
-            conn.close()
+            send(
+                chat_id,
+                "⚠️ خطای داخلی هنگام پردازش لینک رخ داد.",
+                msg_id,
+                MAIN_MENU,
+            )
         except Exception:
             pass
 
-def _is_conn_alive(conn):
-    try:
-        if conn is None or conn.closed:
-            return False
-        with conn.cursor() as c:
-            c.execute("SELECT 1")
-            c.fetchone()
-        return True
-    except Exception:
-        return False
 
-def _run_db(fn, retries=3):
-    last_exc = None
-    _db_semaphore.acquire()
-    try:
-        for attempt in range(retries):
-            conn = None
-            close_it = False
-            try:
-                conn = _db_pool.getconn()
-                _bump("acquired")
+# ============================================================
+# Bot state and keyboards
+# ============================================================
 
-                if not _is_conn_alive(conn):
-                    close_it = True
-                    _safe_putconn(conn, close=True)
-                    conn = None
-                    conn = _db_pool.getconn()
-                    _bump("acquired")
-
-                return fn(conn)
-
-            except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
-                _bump("errors")
-                print(f"[DB RETRY {attempt+1}/{retries}] {type(e).__name__}: {e}", flush=True)
-                last_exc = e
-                close_it = True
-                if attempt < retries - 1:
-                    time.sleep(0.15 * (attempt + 1))
-            except Exception:
-                try:
-                    if conn is not None:
-                        conn.rollback()
-                except Exception:
-                    close_it = True
-                raise
-            finally:
-                if conn is not None:
-                    _safe_putconn(conn, close=close_it)
-
-        raise last_exc if last_exc else Exception("DB operation failed")
-    finally:
-        _db_semaphore.release()
-
-# ================== State (thread-safe) ==================
 USER_STATE = {}
 _state_lock = threading.Lock()
 
-def get_state(cid, default="main"):
-    with _state_lock:
-        return USER_STATE.get(cid, default)
-
-def set_state(cid, value):
-    with _state_lock:
-        USER_STATE[cid] = value
-
 STATE_MAIN = "main"
-STATE_SUBSCRIBE = "subscribe"
 
-# ================== کیبوردها ==================
+
+def get_state(chat_id, default=STATE_MAIN):
+    with _state_lock:
+        return USER_STATE.get(chat_id, default)
+
+
+def set_state(chat_id, value):
+    with _state_lock:
+        USER_STATE[chat_id] = value
+
+
 MAIN_MENU = {
     "keyboard": [
         [{"text": "💰 نرخ دلار و طلا"}],
-        [{"text": "🛒 خرید اشتراک"}]
+        [{"text": "👨‍💻 اطلاعات سازنده"}],
     ],
     "resize_keyboard": True,
-    "one_time_keyboard": False
+    "one_time_keyboard": False,
 }
 
 BACK_MENU = {
     "keyboard": [[{"text": "🔙 بازگشت به منو"}]],
     "resize_keyboard": True,
-    "one_time_keyboard": False
-}
-
-SUBSCRIBE_MENU = {
-    "keyboard": [[{"text": "🔙 بازگشت به منو"}]],
-    "resize_keyboard": True,
-    "one_time_keyboard": False
+    "one_time_keyboard": False,
 }
 
 BTN_PRICES = "💰 نرخ دلار و طلا"
-BTN_SUBSCRIBE = "🛒 خرید اشتراک"
+BTN_CREATOR = "👨‍💻 اطلاعات سازنده"
 BTN_BACK = "🔙 بازگشت به منو"
 
-# ================== روت سلامت ==================
-@app.route('/')
-@app.route('/health')
-@app.route('/Health')
+
+# ============================================================
+# Flask health routes
+# ============================================================
+
+@app.route("/")
+@app.route("/health")
+@app.route("/Health")
 def health_check():
     return "Bot is alive and running!", 200
 
-# ================== دیتابیس ==================
-def init_db():
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS users (
-                     chat_id BIGINT PRIMARY KEY,
-                     first_name TEXT,
-                     username TEXT,
-                     is_blocked INTEGER DEFAULT 0,
-                     license_key TEXT,
-                     license_expires_at TIMESTAMP WITH TIME ZONE
-                     )''')
-        c.execute('''CREATE TABLE IF NOT EXISTS user_activity (
-                     id SERIAL PRIMARY KEY,
-                     chat_id BIGINT,
-                     url TEXT,
-                     action_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                     FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                     )''')
-        c.execute('''CREATE TABLE IF NOT EXISTS messages_log (
-                     id SERIAL PRIMARY KEY,
-                     chat_id BIGINT,
-                     message_text TEXT,
-                     sent_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                     FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                     )''')
-        c.execute('''CREATE TABLE IF NOT EXISTS daily_limits (
-                     chat_id BIGINT PRIMARY KEY,
-                     count INTEGER DEFAULT 0,
-                     reset_at TIMESTAMP WITH TIME ZONE,
-                     FOREIGN KEY (chat_id) REFERENCES users(chat_id)
-                     )''')
-        c.execute('''CREATE TABLE IF NOT EXISTS admin_broadcasts (
-                     id SERIAL PRIMARY KEY,
-                     chat_id BIGINT,
-                     message_id BIGINT,
-                     kind TEXT,
-                     sent_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                     )''')
-        c.execute('CREATE INDEX IF NOT EXISTS idx_activity_chat_time ON user_activity(chat_id, action_time DESC)')
-        c.execute('CREATE INDEX IF NOT EXISTS idx_msg_chat_time ON messages_log(chat_id, sent_at DESC)')
-        conn.commit()
-        c.close()
-    _run_db(_do)
 
-def save_user(chat_id, first_name, username):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('SELECT 1 FROM users WHERE chat_id=%s', (chat_id,))
-        exists = c.fetchone() is not None
-        c.execute('''INSERT INTO users (chat_id, first_name, username)
-                     VALUES (%s, %s, %s)
-                     ON CONFLICT(chat_id) DO UPDATE SET
-                     first_name=EXCLUDED.first_name,
-                     username=EXCLUDED.username''', (chat_id, first_name, username))
-        conn.commit()
-        c.close()
-        return not exists
-    return _run_db(_do)
+# ============================================================
+# Main message handler
+# ============================================================
 
-def is_user_blocked(chat_id):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('SELECT is_blocked FROM users WHERE chat_id=%s', (chat_id,))
-        row = c.fetchone()
-        c.close()
-        return row and row[0] == 1
-    return _run_db(_do)
-
-def block_user(chat_id):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('UPDATE users SET is_blocked=1 WHERE chat_id=%s', (chat_id,))
-        conn.commit()
-        c.close()
-    _run_db(_do)
-
-def get_user_license(chat_id):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('SELECT license_key, license_expires_at FROM users WHERE chat_id=%s', (chat_id,))
-        row = c.fetchone()
-        c.close()
-        return row
-    return _run_db(_do)
-
-def activate_license(chat_id, days=30):
-    expires = datetime.now(timezone.utc) + timedelta(days=days)
-    license_key = f"LIC-{chat_id}-{int(time.time())}"
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('''UPDATE users SET license_key=%s, license_expires_at=%s WHERE chat_id=%s''',
-                  (license_key, expires, chat_id))
-        conn.commit()
-        c.close()
-    _run_db(_do)
-    return license_key
-
-def is_license_active(chat_id):
-    lic = get_user_license(chat_id)
-    if lic and lic[1]:
-        return lic[1] > datetime.now(timezone.utc)
-    return False
-
-def get_all_users():
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('''SELECT chat_id, first_name, username, is_blocked, license_key, license_expires_at 
-                     FROM users ORDER BY chat_id''')
-        rows = c.fetchall()
-        c.close()
-        return rows
-    return _run_db(_do)
-
-# ================== محدودیت روزانه ==================
-def get_free_remaining(chat_id):
-    def _do(conn):
-        c = conn.cursor()
-        now = datetime.now(timezone.utc)
-        c.execute('SELECT count, reset_at FROM daily_limits WHERE chat_id=%s', (chat_id,))
-        row = c.fetchone()
-        c.close()
-        if not row:
-            return FREE_LIMIT
-        count, reset_at = row
-        if now >= reset_at:
-            return FREE_LIMIT
-        return max(0, FREE_LIMIT - count)
-    return _run_db(_do)
-
-def increment_free_usage(chat_id):
-    def _do(conn):
-        c = conn.cursor()
-        now = datetime.now(timezone.utc)
-        reset = now + timedelta(hours=24)
-        c.execute('SELECT count, reset_at FROM daily_limits WHERE chat_id=%s', (chat_id,))
-        row = c.fetchone()
-        if row:
-            count, reset_at = row
-            if now >= reset_at:
-                count = 1
-                reset_time = reset
-            else:
-                count += 1
-                reset_time = reset_at
-            c.execute('UPDATE daily_limits SET count=%s, reset_at=%s WHERE chat_id=%s',
-                      (count, reset_time, chat_id))
-        else:
-            c.execute('INSERT INTO daily_limits (chat_id, count, reset_at) VALUES (%s, 1, %s)',
-                      (chat_id, reset))
-        conn.commit()
-        c.close()
-    _run_db(_do)
-
-# ================== لاگ ==================
-def log_download(chat_id, url):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('INSERT INTO user_activity (chat_id, url) VALUES (%s, %s)', (chat_id, url))
-        conn.commit()
-        c.close()
+def handle_message(chat_id, text, message_id, chat_meta):
     try:
-        _run_db(_do)
-    except Exception as e:
-        print(f"[LOG DOWNLOAD FAIL] {e}", flush=True)
-
-def log_message(chat_id, text):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('INSERT INTO messages_log (chat_id, message_text) VALUES (%s, %s)', (chat_id, text))
-        conn.commit()
-        c.close()
-    try:
-        _run_db(_do)
-    except Exception as e:
-        print(f"[LOG MSG FAIL] {e}", flush=True)
-
-# ================== توابع ادمین ==================
-def save_admin_broadcast(chat_id, message_id, kind):
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('''INSERT INTO admin_broadcasts (chat_id, message_id, kind)
-                     VALUES (%s, %s, %s)''', (chat_id, message_id, kind))
-        conn.commit()
-        c.close()
-    _run_db(_do)
-
-def get_admin_broadcasts(kind=None, chat_id=None):
-    def _do(conn):
-        c = conn.cursor()
-        if kind == "all":
-            c.execute('''SELECT chat_id, message_id FROM admin_broadcasts
-                         WHERE kind='all' ORDER BY sent_at DESC''')
-        elif chat_id is not None:
-            c.execute('''SELECT chat_id, message_id FROM admin_broadcasts
-                         WHERE chat_id=%s ORDER BY sent_at DESC''', (chat_id,))
-        else:
-            c.execute('''SELECT chat_id, message_id FROM admin_broadcasts ORDER BY sent_at DESC''')
-        rows = c.fetchall()
-        c.close()
-        return rows
-    return _run_db(_do)
-
-def delete_admin_broadcasts(kind=None, chat_id=None):
-    targets = get_admin_broadcasts(kind=kind, chat_id=chat_id)
-    deleted, failed = 0, 0
-    for cid, mid in targets:
-        res = api("deleteMessage", chat_id=cid, message_id=mid)
-        if res.get("ok"):
-            deleted += 1
-        else:
-            failed += 1
-    def _do(conn):
-        c = conn.cursor()
-        if kind == "all":
-            c.execute("DELETE FROM admin_broadcasts WHERE kind='all'")
-        elif chat_id is not None:
-            c.execute("DELETE FROM admin_broadcasts WHERE chat_id=%s", (chat_id,))
-        conn.commit()
-        c.close()
-    _run_db(_do)
-    return deleted, failed
-
-def broadcast_to_all(text):
-    users = get_all_users()
-    sent, failed = 0, 0
-    for r in users:
-        cid = r[0]
-        if r[3]:
-            continue
-        res = send(cid, text)
-        if res.get("ok"):
-            mid = res.get("result", {}).get("message_id")
-            if mid:
-                save_admin_broadcast(cid, mid, "all")
-            sent += 1
-        else:
-            failed += 1
-        time.sleep(0.05)
-    return sent, failed
-
-def send_to_one(chat_id, text):
-    res = send(chat_id, text)
-    if res.get("ok"):
-        mid = res.get("result", {}).get("message_id")
-        if mid:
-            save_admin_broadcast(chat_id, mid, "single")
-        return True
-    return False
-
-def factor_last_24h(chat_id):
-    since = datetime.now(timezone.utc) - timedelta(hours=24)
-    def _do(conn):
-        c = conn.cursor()
-        c.execute('''SELECT url, action_time FROM user_activity
-                     WHERE chat_id=%s AND action_time >= %s
-                     ORDER BY action_time DESC''', (chat_id, since))
-        downloads = c.fetchall()
-        c.execute('''SELECT message_text, sent_at FROM messages_log
-                     WHERE chat_id=%s AND sent_at >= %s
-                     ORDER BY sent_at DESC''', (chat_id, since))
-        messages = c.fetchall()
-        c.close()
-        return downloads, messages
-    downloads, messages = _run_db(_do)
-
-    tehran_tz = timezone(timedelta(hours=3, minutes=30))
-    def fmt(dt):
-        return dt.astimezone(tehran_tz).strftime("%Y-%m-%d %H:%M")
-
-    lines = [f"📊 فعالیت ۲۴ ساعت اخیر کاربر {chat_id}", "───────────────"]
-    lines.append(f"📥 دانلودها ({len(downloads)}):")
-    if downloads:
-        for url, t in downloads:
-            lines.append(f"• {fmt(t)} — {url[:60]}")
-    else:
-        lines.append("• بدون دانلود")
-    lines.append("───────────────")
-    lines.append(f"✍️ پیام‌های ثبت‌شده ({len(messages)}):")
-    if messages:
-        for txt, t in messages:
-            lines.append(f"• {fmt(t)} — {txt[:60]}")
-    else:
-        lines.append("• بدون پیام")
-    return "\n".join(lines)
-
-# ================== API سروش ==================
-def api(method, timeout=60, **params):
-    try:
-        r = _session.post(f"{API_BASE}/{method}", json=params, timeout=timeout)
-        return r.json()
-    except Exception as e:
-        print(e, flush=True)
-        return {"ok": False}
-
-def send(chat_id, text, reply_to=None, keyboard=None):
-    p = {"chat_id": chat_id, "text": text}
-    if reply_to:
-        p["reply_to_message_id"] = reply_to
-    if keyboard:
-        p["reply_markup"] = keyboard
-    return api("sendMessage", **p)
-
-def send_video(chat_id, video_path, caption=None, reply_to=None):
-    url = f"{API_BASE}/sendVideo"
-    try:
-        with open(video_path, 'rb') as f:
-            files = {'video': f}
-            data = {'chat_id': chat_id}
-            if caption: data['caption'] = caption
-            if reply_to: data['reply_to_message_id'] = reply_to
-            r = _media_session.post(url, data=data, files=files, timeout=180)
-            return r.json()
-    except Exception as e:
-        print(f"[SEND VIDEO ERROR] {e}", flush=True)
-        return {"ok": False}
-
-def send_photo(chat_id, photo_path, caption=None, reply_to=None):
-    url = f"{API_BASE}/sendPhoto"
-    try:
-        with open(photo_path, 'rb') as f:
-            files = {'photo': f}
-            data = {'chat_id': chat_id}
-            if caption: data['caption'] = caption
-            if reply_to: data['reply_to_message_id'] = reply_to
-            r = _media_session.post(url, data=data, files=files, timeout=120)
-            return r.json()
-    except Exception as e:
-        print(f"[SEND PHOTO ERROR] {e}", flush=True)
-        return {"ok": False}
-
-# ================== تاریخ ==================
-def iran_datetime_str():
-    tehran_tz = timezone(timedelta(hours=3, minutes=30))
-    now = datetime.now(tehran_tz)
-    jnow = jdatetime.datetime.fromgregorian(datetime=now)
-    return jnow.strftime("%A %d %B %Y  -  %H:%M:%S")
-
-def greeting_time():
-    tehran_tz = timezone(timedelta(hours=3, minutes=30))
-    h = datetime.now(tehran_tz).hour
-    if 5 <= h < 12:
-        return "صبح بخیر"
-    if 12 <= h < 17:
-        return "ظهر بخیر"
-    if 17 <= h < 21:
-        return "عصر بخیر"
-    return "شب بخیر"
-
-# ================== قیمت (با cache) ==================
-_price_cache = {"data": None, "ts": 0}
-_price_lock = threading.Lock()
-
-def get_prices():
-    now_ts = time.time()
-    with _price_lock:
-        if _price_cache["data"] and (now_ts - _price_cache["ts"] < 60):
-            return _price_cache["data"]
-
-    try:
-        r = _session.get("https://call1.tgju.org/ajax.json", timeout=8,
-                         headers={"User-Agent": "Mozilla/5.0"})
-        cur = r.json().get("current", {})
-        def find(*keys):
-            for k in keys:
-                p = cur.get(k, {}).get("p", "")
-                if p and p != "0":
-                    return p
-            return "—"
-        text = (
-            "💰 قیمت‌های لحظه‌ای\n───────────────\n"
-            f"💵 دلار: {find('price_dollar_rl', 'dollar_rl')} ریال\n───────────────\n"
-            f"🥇 گرم طلا: {find('geram18')} ریال\n"
-            f"🪙 سکه: {find('sekee', 'sekke_emami')} ریال\n"
-            f"🪙 نیم: {find('nim', 'sekke_nim')} ریال\n"
-            f"🪙 ربع: {find('rob', 'sekke_rob')} ریال\n───────────────\n"
-            f"🕐 {iran_datetime_str()}"
+        is_new = save_user(
+            chat_id,
+            chat_meta.get("first_name", ""),
+            chat_meta.get("username", ""),
         )
-        with _price_lock:
-            _price_cache["data"] = text
-            _price_cache["ts"] = now_ts
-        return text
-    except Exception as e:
-        return f"⚠️ خطا: {e}"
-
-# ================== اینستاگرام ==================
-_INSTA_RE = re.compile(r"instagram\.com/(reel|reels|p|tv|stories)/", re.IGNORECASE)
-_INSTA_LINK_RE = re.compile(
-    r"https?://[^\s]+instagram\.com/(?:reel|reels|p|tv|stories)/[^\s]+",
-    re.IGNORECASE
-)
-
-def is_instagram_url(text):
-    return bool(_INSTA_RE.search(text or ""))
-
-def download_and_send_instagram(chat_id, url, reply_to=None):
-    tmp_files = []
-    try:
-        resp = _session.get(
-            FASTSAVER_ENDPOINT,
-            params={"url": url},
-            headers={"X-Api-Key": FASTSAVER_API_KEY},
-            timeout=25
-        )
-        data = resp.json()
-
-        if not data.get("ok"):
-            error = data.get("detail", data.get("error", "خطای ناشناخته"))
-            send(chat_id, f"⚠️ {error}", reply_to)
-            return None
-
-        media_type = data.get("type", "")
-
-        items = []
-        if media_type == "album":
-            for it in data.get("items", []):
-                durl = it.get("download_url")
-                if durl:
-                    items.append((durl, it.get("type", "video")))
-        elif media_type in ("video", "image"):
-            durl = data.get("download_url")
-            if durl:
-                items.append((durl, media_type))
-
-        if not items:
-            send(chat_id, "⚠️ محتوایی پیدا نشد.", reply_to)
-            return None
-
-        send(chat_id, "📥 در حال دریافت و ارسال محتوا...", reply_to)
-
-        sent_any = False
-        for durl, itype in items:
-            is_video = (itype == "video")
-            suffix = ".mp4" if is_video else ".jpg"
-
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                media_resp = _media_session.get(durl, stream=True, timeout=(10, 120))
-                media_resp.raise_for_status()
-                for chunk in media_resp.iter_content(chunk_size=65536):
-                    if chunk:
-                        f.write(chunk)
-                fpath = f.name
-            tmp_files.append(fpath)
-
-            if is_video:
-                result = send_video(chat_id, fpath, reply_to=reply_to)
-            else:
-                result = send_photo(chat_id, fpath, reply_to=reply_to)
-
-            if result.get("ok"):
-                sent_any = True
-            else:
-                print(f"[SEND MEDIA FAILED] {result}", flush=True)
-
-        return True if sent_any else None
-
-    except requests.exceptions.Timeout:
-        send(chat_id, "⚠️ زمان درخواست به پایان رسید.", reply_to)
-        return None
-    except requests.exceptions.RequestException as e:
-        print(f"[FASTSAVER NETWORK ERROR] {e}", flush=True)
-        send(chat_id, "⚠️ خطا در ارتباط با سرویس دانلود.", reply_to)
-        return None
-    except Exception as e:
-        print(f"[INSTA ERROR] {e}", flush=True)
-        send(chat_id, f"⚠️ خطا: {str(e)[:100]}", reply_to)
-        return None
-    finally:
-        for fp in tmp_files:
-            try:
-                os.unlink(fp)
-            except Exception:
-                pass
-
-# ================== پردازش اینستاگرام ==================
-def process_instagram(chat_id, url, msg_id):
-    try:
-        licensed = is_license_active(chat_id)
-        if not licensed:
-            remaining = get_free_remaining(chat_id)
-            if remaining <= 0:
-                send(chat_id,
-                     "⛔ محدودیت ۲۴ ساعته (۵ لینک رایگان) تمام شد.\n"
-                     "برای خرید اشتراک به منوی «خرید اشتراک» مراجعه کنید.",
-                     msg_id, MAIN_MENU)
-                return
-
-        success = download_and_send_instagram(chat_id, url, msg_id)
-
-        if success:
-            log_download(chat_id, url)
-            if not licensed:
-                increment_free_usage(chat_id)
-                remaining = get_free_remaining(chat_id)
-                send(chat_id,
-                     f"✅ ارسال موفق.\n"
-                     f"🔋 سهمیه رایگان باقی‌مانده: {remaining} از {FREE_LIMIT}\n\n"
-                     f"📎 می‌توانید لینک بعدی را ارسال کنید.",
-                     msg_id, MAIN_MENU)
-            else:
-                send(chat_id,
-                     "✅ ارسال موفق.\n\n📎 می‌توانید لینک بعدی را ارسال کنید.",
-                     msg_id, MAIN_MENU)
-        else:
-            send(chat_id,
-                 "🔁 می‌توانید دوباره تلاش کنید یا لینک دیگری ارسال کنید.",
-                 msg_id, MAIN_MENU)
-    except Exception as e:
-        print(f"[PROCESS INSTA ERROR] {e}", flush=True)
-
-# ================== هندلر اصلی ==================
-def handle_message(cid, txt, msg_id, chat_meta):
-    try:
-        is_new = save_user(cid, chat_meta.get("first_name", ""), chat_meta.get("username", ""))
-    except Exception as e:
-        print(f"[SAVE USER FAIL] {e}", flush=True)
+    except Exception as exc:
+        print(f"[SAVE USER FAIL] {exc}", flush=True)
         is_new = False
 
     try:
-        if is_user_blocked(cid):
+        if is_user_blocked(chat_id):
             return
-    except Exception as e:
-        print(f"[BLOCK CHECK FAIL] {e}", flush=True)
+    except Exception as exc:
+        print(f"[BLOCK CHECK FAIL] {exc}", flush=True)
 
-    # ========== اولویت ۱: لینک اینستاگرام ==========
-    if is_instagram_url(txt):
-        links = _INSTA_LINK_RE.findall(txt)
+    # Instagram links are handled before ordinary menu messages.
+    if is_instagram_url(text):
+        links = extract_instagram_links(text)
+
         if not links:
-            links = [txt.strip()]
+            send(
+                chat_id,
+                "⚠️ لینک اینستاگرام معتبر تشخیص داده نشد.",
+                message_id,
+                MAIN_MENU,
+            )
+            return
+
         for link in links:
-            process_instagram(cid, link, msg_id)
+            process_instagram(chat_id, link, message_id)
+
         return
 
-    # ========== دستورات ادمین ==========
-    if cid == ADMIN_ID:
-        if txt == "/users":
+    # Admin commands
+    if chat_id == ADMIN_ID:
+
+        if text == "/users":
             rows = get_all_users()
+
             if not rows:
-                send(cid, "هیچ کاربری ثبت نشده.", msg_id)
+                send(chat_id, "هنوز کاربری ثبت نشده است.", message_id)
             else:
-                report = "👥 لیست کاربران:\n───────────────\n"
-                for r in rows[:30]:
-                    blocked = "🚫" if r[3] else "✅"
-                    lic_status = "💎 فعال" if (r[4] and r[5] and r[5] > datetime.now(timezone.utc)) else "🆓 رایگان"
-                    report += f"{blocked} {r[1]} | ID: {r[0]} | {lic_status}\n"
-                send(cid, report, msg_id)
+                report_lines = [
+                    "👥 فهرست کاربران",
+                    "───────────────",
+                    f"تعداد کل: {len(rows)}",
+                ]
+
+                for row in rows[:50]:
+                    blocked = "🚫" if row["is_blocked"] else "✅"
+                    name = row["first_name"] or "بدون نام"
+                    remaining = get_free_remaining(row["chat_id"])
+                    report_lines.append(
+                        f"{blocked} {name} | ID: {row['chat_id']} | "
+                        f"باقی‌مانده امروز: {remaining}"
+                    )
+
+                if len(rows) > 50:
+                    report_lines.append(
+                        f"\nنمایش ۵۰ کاربر اول از {len(rows)} کاربر."
+                    )
+
+                send(chat_id, "\n".join(report_lines), message_id)
+
             return
 
-        if txt.startswith("/activate "):
+        if text.startswith("/block "):
             try:
-                target = int(txt.split(" ")[1])
-                key = activate_license(target, 30)
-                send(cid, f"✅ لایسنس ۳۰ روزه برای {target} فعال شد.\nکلید: {key}", msg_id)
+                target = int(text.split(maxsplit=1)[1])
+                found = block_user(target)
+
+                send(
+                    chat_id,
+                    "✅ کاربر مسدود شد."
+                    if found else "⚠️ کاربر در دیتابیس پیدا نشد.",
+                    message_id,
+                )
             except Exception:
-                send(cid, "فرمت: /activate 123456789", msg_id)
+                send(chat_id, "فرمت صحیح: /block 123456789", message_id)
+
             return
 
-        if txt.startswith("/block "):
-            try:
-                block_user(int(txt.split(" ")[1]))
-                send(cid, "کاربر مسدود شد.", msg_id)
-            except Exception:
-                send(cid, "فرمت: /block 123456789", msg_id)
-            return
+        if text.startswith("/all"):
+            body = text[len("/all"):].strip()
 
-        if txt.startswith("/all"):
-            body = txt[len("/all"):].strip()
             if not body:
-                send(cid, "فرمت: /all متن پیام", msg_id); return
-            s, f = broadcast_to_all(body)
-            send(cid, f"📤 ارسال شد به {s} کاربر. ناموفق: {f}", msg_id)
+                send(chat_id, "فرمت صحیح: /all متن پیام", message_id)
+                return
+
+            sent_count, failed_count = broadcast_to_all(body)
+
+            send(
+                chat_id,
+                f"📤 ارسال همگانی تمام شد.\n"
+                f"✅ موفق: {sent_count}\n"
+                f"⚠️ ناموفق: {failed_count}",
+                message_id,
+            )
             return
 
-        if txt.startswith("/send"):
-            parts = txt.split(maxsplit=2)
+        if text.startswith("/send"):
+            parts = text.split(maxsplit=2)
+
             if len(parts) < 3:
-                send(cid, "فرمت: /send chatid متن پیام", msg_id); return
+                send(
+                    chat_id,
+                    "فرمت صحیح: /send chatid متن پیام",
+                    message_id,
+                )
+                return
+
             try:
                 target = int(parts[1])
             except ValueError:
-                send(cid, "chatid باید عدد باشد.", msg_id); return
+                send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+                return
+
             ok = send_to_one(target, parts[2])
-            send(cid, "✅ ارسال شد." if ok else "⚠️ ارسال ناموفق.", msg_id)
+            send(
+                chat_id,
+                "✅ پیام ارسال شد." if ok else "⚠️ ارسال پیام ناموفق بود.",
+                message_id,
+            )
             return
 
-        if txt.strip() == "/delete all":
-            d, f = delete_admin_broadcasts(kind="all")
-            send(cid, f"🗑 حذف‌شده: {d} | ناموفق: {f}", msg_id)
+        if text.strip() == "/delete all":
+            deleted, failed = delete_admin_broadcasts(kind="all")
+            send(
+                chat_id,
+                f"🗑 حذف‌شده: {deleted}\n⚠️ ناموفق: {failed}",
+                message_id,
+            )
             return
 
-        if txt.startswith("/delete"):
-            parts = txt.split()
+        if text.startswith("/delete"):
+            parts = text.split()
+
             if len(parts) < 2:
-                send(cid, "فرمت: /delete all  یا  /delete chatid", msg_id); return
+                send(
+                    chat_id,
+                    "فرمت:\n/delete all\n/delete chatid",
+                    message_id,
+                )
+                return
+
             if parts[1] == "all":
-                d, f = delete_admin_broadcasts(kind="all")
-                send(cid, f"🗑 حذف‌شده: {d} | ناموفق: {f}", msg_id)
+                deleted, failed = delete_admin_broadcasts(kind="all")
+                send(
+                    chat_id,
+                    f"🗑 حذف‌شده: {deleted}\n⚠️ ناموفق: {failed}",
+                    message_id,
+                )
             else:
                 try:
                     target = int(parts[1])
                 except ValueError:
-                    send(cid, "chatid باید عدد باشد.", msg_id); return
-                d, f = delete_admin_broadcasts(chat_id=target)
-                send(cid, f"🗑 حذف‌شده برای {target}: {d} | ناموفق: {f}", msg_id)
+                    send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+                    return
+
+                deleted, failed = delete_admin_broadcasts(
+                    chat_id=target
+                )
+                send(
+                    chat_id,
+                    f"🗑 حذف‌شده برای {target}: {deleted}\n"
+                    f"⚠️ ناموفق: {failed}",
+                    message_id,
+                )
+
             return
 
-        if txt.startswith("/factor"):
-            parts = txt.split()
+        if text.startswith("/factor"):
+            parts = text.split()
+
             if len(parts) < 2:
-                send(cid, "فرمت: /factor chatid", msg_id); return
+                send(chat_id, "فرمت صحیح: /factor chatid", message_id)
+                return
+
             try:
                 target = int(parts[1])
             except ValueError:
-                send(cid, "chatid باید عدد باشد.", msg_id); return
-            send(cid, factor_last_24h(target), msg_id)
+                send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+                return
+
+            send(chat_id, factor_last_24h(target), message_id)
             return
 
-    # ========== فیلتر الفاظ ==========
+    # Profanity filter
     try:
-        if profanity_filter.contains_profanity(txt):
-            send(cid, "⚠️ خطا: پیام حاوی الفاظ نامناسب است.", msg_id, MAIN_MENU)
+        if profanity_filter.contains_profanity(text):
+            send(
+                chat_id,
+                "⚠️ پیام حاوی الفاظ نامناسب است.",
+                message_id,
+                MAIN_MENU,
+            )
             return
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[PROFANITY FILTER ERROR] {exc}", flush=True)
 
-    # ========== /start ==========
-    if txt.startswith("/start"):
-        set_state(cid, STATE_MAIN)
-        licensed = is_license_active(cid)
-        if licensed:
-            lic = get_user_license(cid)
-            lic_msg = f"✅ اشتراک فعال تا {lic[1][:10]}"
-        else:
-            remaining = get_free_remaining(cid)
-            lic_msg = f"🆓 رایگان - سهمیه باقی‌مانده: {remaining} از {FREE_LIMIT}"
+    # /start
+    if text.startswith("/start"):
+        set_state(chat_id, STATE_MAIN)
+
+        remaining = get_free_remaining(chat_id)
+        quota_text = (
+            f"🆓 سهمیه امروز: {remaining} از {FREE_LIMIT} دانلود"
+        )
+
+        name = chat_meta.get("first_name") or "دوست عزیز"
 
         if is_new:
-            name = chat_meta.get("first_name", "دوست عزیز")
             welcome = (
                 f"{greeting_time()} {name} عزیز 🌟\n"
-                f"به ربات ما خوش آمدید!\n"
-                f"🕐 {iran_datetime_str()}\n───────────────\n"
-                f"وضعیت اشتراک: {lic_msg}\n\n"
-                "💡 کافیه لینک ریلز/پست/استوری اینستاگرام رو بفرستید.\n"
-                "از منوی زیر هم می‌تونید استفاده کنید:"
+                "به ربات خوش آمدید!\n"
+                f"🕐 {iran_datetime_str()}\n"
+                "───────────────\n"
+                f"{quota_text}\n\n"
+                "💡 لینک ریلز، پست یا محتوای عمومی اینستاگرام را "
+                "ارسال کنید تا دریافت و برایتان ارسال شود.\n\n"
+                "از منوی زیر هم می‌توانید استفاده کنید:"
             )
         else:
             welcome = (
-                f"سلام دوباره {chat_meta.get('first_name', 'دوست عزیز')} 👋\n"
-                f"وضعیت اشتراک: {lic_msg}\n\n"
-                "💡 کافیه لینک اینستاگرام رو بفرستید.\n"
-                "از منوی زیر هم می‌تونید استفاده کنید:"
+                f"سلام دوباره {name} 👋\n"
+                f"{quota_text}\n\n"
+                "💡 لینک اینستاگرام را ارسال کنید تا دریافت شود."
             )
-        send(cid, welcome, msg_id, MAIN_MENU)
+
+        send(chat_id, welcome, message_id, MAIN_MENU)
         return
 
-    # ========== دکمه بازگشت ==========
-    if txt == BTN_BACK:
-        set_state(cid, STATE_MAIN)
-        send(cid, "🏠 به منوی اصلی بازگشتید.", msg_id, MAIN_MENU)
+    # Back to main menu
+    if text == BTN_BACK:
+        set_state(chat_id, STATE_MAIN)
+        send(
+            chat_id,
+            "🏠 به منوی اصلی بازگشتید.",
+            message_id,
+            MAIN_MENU,
+        )
         return
 
-    # ========== منوی اصلی ==========
-    if txt == BTN_PRICES:
-        set_state(cid, STATE_MAIN)
-        send(cid, get_prices(), msg_id, MAIN_MENU)
+    # Price menu
+    if text == BTN_PRICES:
+        set_state(chat_id, STATE_MAIN)
+        send(chat_id, get_prices(), message_id, MAIN_MENU)
         return
 
-    if txt == BTN_SUBSCRIBE:
-        set_state(cid, STATE_SUBSCRIBE)
-        send(cid,
-             "🛒 برای خرید اشتراک ماهانه لطفاً به آیدی زیر پیام دهید:\n\n"
-             "👉 @akh_133",
-             msg_id, SUBSCRIBE_MENU)
+    # Creator information
+    if text == BTN_CREATOR:
+        set_state(chat_id, STATE_MAIN)
+        send(
+            chat_id,
+            "👨‍💻 اطلاعات سازنده\n"
+            "───────────────\n"
+            "توسعه‌دهنده: @akh_133\n"
+            "📩 ارتباط و پشتیبانی: @akh_133\n"
+            "───────────────",
+            message_id,
+            MAIN_MENU,
+        )
         return
 
-    # ========== حالت خرید اشتراک ==========
-    if get_state(cid, STATE_MAIN) == STATE_SUBSCRIBE:
-        send(cid,
-             "⚠️ لطفاً فقط از منوی زیر استفاده کنید یا بازگشت بزنید.",
-             msg_id, SUBSCRIBE_MENU)
-        return
+    # Any other text
+    send(
+        chat_id,
+        "⚠️ لطفاً یکی از گزینه‌های منو را انتخاب کنید.\n\n"
+        "💡 برای دریافت محتوا، لینک اینستاگرام را ارسال کنید.",
+        message_id,
+        MAIN_MENU,
+    )
 
-    # ========== پیام خارج از منو ==========
-    send(cid,
-         "⚠️ لطفاً یکی از گزینه‌های منو را انتخاب کنید.\n"
-         "💡 یا لینک اینستاگرام بفرستید تا دانلود کنم.",
-         msg_id, MAIN_MENU)
 
-# ================== حلقه اصلی ==================
-_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="msg")
+# ============================================================
+# Worker pool and polling loop
+# ============================================================
+
+_executor = ThreadPoolExecutor(
+    max_workers=10,
+    thread_name_prefix="message-worker",
+)
+
+
+def safe_handle(chat_id, text, message_id, chat_meta):
+    try:
+        handle_message(chat_id, text, message_id, chat_meta)
+    except Exception as exc:
+        print(f"[HANDLE ERROR] {exc}", flush=True)
+        try:
+            send(
+                chat_id,
+                "⚠️ خطای داخلی رخ داد. لطفاً دوباره تلاش کنید.",
+                message_id,
+                MAIN_MENU,
+            )
+        except Exception:
+            pass
+
 
 def bot_loop():
     offset = 0
     print("BOT STARTED", flush=True)
+
     while True:
         try:
-            res = api("getUpdates", timeout=35, offset=offset, limit=100,
-                      allowed_updates=["message"])
-            if not res.get("ok"):
+            result = api(
+                "getUpdates",
+                timeout=40,
+                offset=offset,
+                limit=100,
+                allowed_updates=["message"],
+            )
+
+            if not result.get("ok"):
                 time.sleep(3)
                 continue
 
-            for u in res.get("result", []):
-                offset = u["update_id"] + 1
-                m = u.get("message")
-                if not m:
-                    continue
-                txt = (m.get("text") or "").strip()
-                cid = m["chat"]["id"]
-                if not txt:
-                    continue
-                print(f"[CHAT ID] {cid} | Name: {m['chat'].get('first_name','')} | Text: {txt}", flush=True)
-                _executor.submit(_safe_handle, cid, txt, m["message_id"], m.get("chat", {}))
+            for update in result.get("result", []):
+                offset = update["update_id"] + 1
 
-        except Exception as e:
-            print(f"[LOOP ERROR] {e}", flush=True)
+                message = update.get("message")
+                if not message:
+                    continue
+
+                text = (message.get("text") or "").strip()
+                chat_id = message.get("chat", {}).get("id")
+                message_id = message.get("message_id")
+
+                if not text or chat_id is None or message_id is None:
+                    continue
+
+                chat_meta = message.get("chat", {})
+
+                print(
+                    f"[MESSAGE] chat_id={chat_id} | "
+                    f"name={chat_meta.get('first_name', '')} | "
+                    f"text={text[:120]}",
+                    flush=True,
+                )
+
+                _executor.submit(
+                    safe_handle,
+                    chat_id,
+                    text,
+                    message_id,
+                    chat_meta,
+                )
+
+        except Exception as exc:
+            print(f"[POLLING LOOP ERROR] {exc}", flush=True)
             time.sleep(3)
 
-def _safe_handle(cid, txt, msg_id, chat_meta):
-    try:
-        handle_message(cid, txt, msg_id, chat_meta)
-    except Exception as e:
-        print(f"[HANDLE ERROR] {e}", flush=True)
-        try:
-            send(cid, f"⚠️ خطای داخلی: {str(e)[:80]}", msg_id, MAIN_MENU)
-        except Exception:
-            pass
 
-# ================== Pool Watchdog ==================
-def _pool_watchdog():
-    while True:
-        time.sleep(60)
-        try:
-            if _db_pool is None:
-                continue
-            test = _db_pool.getconn()
-            _safe_putconn(test)
-        except Exception as e:
-            print(f"[POOL WATCHDOG] rebuilding pool: {e}", flush=True)
-            try:
-                with _pool_lock:
-                    old = _db_pool
-                    _db_pool = None
-                    try:
-                        old.closeall()
-                    except Exception:
-                        pass
-                _init_pool()
-            except Exception as e2:
-                print(f"[POOL WATCHDOG REBUILD FAIL] {e2}", flush=True)
+# ============================================================
+# Application startup
+# ============================================================
 
-# ================== اجرا ==================
 if __name__ == "__main__":
-    _init_pool()
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN environment variable is missing."
+        )
+
+    if not FASTSAVER_API_KEY:
+        raise RuntimeError(
+            "FASTSAVER_API_KEY environment variable is missing."
+        )
+
     init_db()
-    threading.Thread(target=bot_loop, daemon=True).start()
-    threading.Thread(target=_pool_watchdog, daemon=True).start()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+
+    threading.Thread(
+        target=bot_loop,
+        daemon=True,
+        name="soroush-polling",
+    ).start()
+
+    port = int(os.environ.get("PORT", "10000"))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        threaded=True,
+    )
