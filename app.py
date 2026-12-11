@@ -18,7 +18,7 @@ from persian_text_guard import ProfanityFilter, WordList
 # ============================================================
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "18351322"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
 
 API_BASE = f"https://api.splus.ir/bot{BOT_TOKEN}"
 
@@ -27,6 +27,11 @@ FASTSAVER_ENDPOINT = "https://api.fastsaver.io/v1/fetch"
 
 FREE_LIMIT = 20
 TEHRAN = ZoneInfo("Asia/Tehran")
+
+MAX_ACTIVITY_LOGS = 5000
+MAX_MESSAGE_LOGS = 5000
+MAX_BROADCAST_LOGS = 5000
+MAX_REPORT_CHARS = 3500
 
 app = Flask(__name__)
 profanity_filter = ProfanityFilter(WordList.persian_default())
@@ -43,6 +48,28 @@ _media_session = requests.Session()
 _media_session.headers.update({"Connection": "keep-alive"})
 
 
+# ============================================================
+# Keyboards & buttons (defined before any function that uses them)
+# ============================================================
+
+BTN_PRICES = "💰 نرخ دلار و طلا"
+BTN_CREATOR = "👨‍💻 اطلاعات سازنده"
+BTN_BACK = "🔙 بازگشت به منو"
+
+MAIN_MENU = {
+    "keyboard": [
+        [{"text": BTN_PRICES}],
+        [{"text": BTN_CREATOR}],
+    ],
+    "resize_keyboard": True,
+    "one_time_keyboard": False,
+}
+
+BACK_MENU = {
+    "keyboard": [[{"text": BTN_BACK}]],
+    "resize_keyboard": True,
+    "one_time_keyboard": False,
+}
 
 
 # ============================================================
@@ -51,23 +78,11 @@ _media_session.headers.update({"Connection": "keep-alive"})
 
 _memory_lock = threading.RLock()
 
-# اطلاعات کاربران
 USERS = {}
-
-# سهمیه روزانه کاربران
 DAILY_LIMITS = {}
-
-# تاریخچه دانلودها و پیام‌ها
 USER_ACTIVITY = []
 MESSAGES_LOG = []
-
-# تاریخچه پیام‌های مدیریتی
 ADMIN_BROADCASTS = []
-
-# محدودیت حافظه گزارش‌ها
-MAX_ACTIVITY_LOGS = 5000
-MAX_MESSAGE_LOGS = 5000
-MAX_BROADCAST_LOGS = 5000
 
 
 def save_user(chat_id, first_name, username):
@@ -75,12 +90,13 @@ def save_user(chat_id, first_name, username):
 
     with _memory_lock:
         is_new = chat_id not in USERS
+        existing = USERS.get(chat_id, {})
 
         USERS[chat_id] = {
             "chat_id": chat_id,
-            "first_name": first_name or "",
-            "username": username or "",
-            "is_blocked": USERS.get(chat_id, {}).get("is_blocked", False),
+            "first_name": (first_name or existing.get("first_name", "")),
+            "username": (username or existing.get("username", "")),
+            "is_blocked": existing.get("is_blocked", False),
         }
 
         return is_new
@@ -92,14 +108,14 @@ def is_user_blocked(chat_id):
         return bool(user and user["is_blocked"])
 
 
-def block_user(chat_id):
+def block_user(chat_id, blocked=True):
     with _memory_lock:
         user = USERS.get(int(chat_id))
 
         if not user:
             return False
 
-        user["is_blocked"] = True
+        user["is_blocked"] = bool(blocked)
         return True
 
 
@@ -109,7 +125,7 @@ def get_all_users():
             dict(user)
             for user in sorted(
                 USERS.values(),
-                key=lambda item: item["chat_id"]
+                key=lambda item: item["chat_id"],
             )
         ]
 
@@ -131,10 +147,6 @@ def get_free_remaining(chat_id):
 
 
 def try_consume_daily(chat_id):
-    """
-    Reserve one download atomically.
-    Prevents parallel requests from exceeding the daily limit.
-    """
     chat_id = int(chat_id)
     today = _today_tehran()
     key = (chat_id, today)
@@ -150,7 +162,6 @@ def try_consume_daily(chat_id):
 
 
 def refund_daily_usage(chat_id):
-    """Return one reserved download to the user's quota."""
     chat_id = int(chat_id)
     today = _today_tehran()
     key = (chat_id, today)
@@ -217,11 +228,8 @@ def get_admin_broadcasts(kind=None, chat_id=None):
     with _memory_lock:
         records = list(ADMIN_BROADCASTS)
 
-    if kind == "all":
-        records = [
-            item for item in records
-            if item["kind"] == "all"
-        ]
+    if kind is not None:
+        records = [item for item in records if item["kind"] == kind]
 
     if chat_id is not None:
         records = [
@@ -229,27 +237,27 @@ def get_admin_broadcasts(kind=None, chat_id=None):
             if item["chat_id"] == int(chat_id)
         ]
 
-    records.sort(
-        key=lambda item: item["sent_at"],
-        reverse=True,
-    )
+    records.sort(key=lambda item: item["sent_at"], reverse=True)
 
     return [
-        (item["chat_id"], item["message_id"])
+        (item["chat_id"], item["message_id"], item["kind"])
         for item in records
     ]
 
 
 def delete_admin_broadcasts(kind=None, chat_id=None):
-    targets = get_admin_broadcasts(
-        kind=kind,
-        chat_id=chat_id,
-    )
+    """
+    Delete recorded broadcast messages via the API.
+    Only successfully deleted (or already-gone) records are removed
+    from memory; failures are kept so they can be retried.
+    """
+    targets = get_admin_broadcasts(kind=kind, chat_id=chat_id)
 
     deleted = 0
     failed = 0
+    succeeded_keys = set()
 
-    for target_chat_id, message_id in targets:
+    for target_chat_id, message_id, record_kind in targets:
         result = api(
             "deleteMessage",
             chat_id=target_chat_id,
@@ -258,24 +266,16 @@ def delete_admin_broadcasts(kind=None, chat_id=None):
 
         if result.get("ok"):
             deleted += 1
+            succeeded_keys.add((target_chat_id, message_id, record_kind))
         else:
             failed += 1
 
-    # مشابه نسخه قبلی: پس از تلاش برای حذف،
-    # سوابق مربوط به درخواست حذف‌شده پاک می‌شوند.
     with _memory_lock:
-        if kind == "all":
-            ADMIN_BROADCASTS[:] = [
-                item for item in ADMIN_BROADCASTS
-                if item["kind"] != "all"
-            ]
-
-        elif chat_id is not None:
-            target_id = int(chat_id)
-            ADMIN_BROADCASTS[:] = [
-                item for item in ADMIN_BROADCASTS
-                if item["chat_id"] != target_id
-            ]
+        ADMIN_BROADCASTS[:] = [
+            item for item in ADMIN_BROADCASTS
+            if (item["chat_id"], item["message_id"], item["kind"])
+            not in succeeded_keys
+        ]
 
     return deleted, failed
 
@@ -295,22 +295,13 @@ def broadcast_to_all(message_text):
         result = send(chat_id, message_text)
 
         if result.get("ok"):
-            message_id = (
-                result.get("result", {}).get("message_id")
-            )
+            message_id = result.get("result", {}).get("message_id")
 
             if message_id:
                 try:
-                    save_admin_broadcast(
-                        chat_id,
-                        message_id,
-                        "all",
-                    )
+                    save_admin_broadcast(chat_id, message_id, "all")
                 except Exception as exc:
-                    print(
-                        f"[BROADCAST LOG FAIL] {exc}",
-                        flush=True,
-                    )
+                    print(f"[BROADCAST LOG FAIL] {exc}", flush=True)
 
             sent += 1
         else:
@@ -325,16 +316,10 @@ def send_to_one(chat_id, message_text):
     result = send(chat_id, message_text)
 
     if result.get("ok"):
-        message_id = (
-            result.get("result", {}).get("message_id")
-        )
+        message_id = result.get("result", {}).get("message_id")
 
         if message_id:
-            save_admin_broadcast(
-                chat_id,
-                message_id,
-                "single",
-            )
+            save_admin_broadcast(chat_id, message_id, "single")
 
         return True
 
@@ -350,42 +335,27 @@ def factor_last_24h(chat_id):
             dict(item)
             for item in USER_ACTIVITY
             if item["chat_id"] == target_id
-            and datetime.fromisoformat(
-                item["action_time"]
-            ) >= since
+            and datetime.fromisoformat(item["action_time"]) >= since
         ]
 
         messages = [
             dict(item)
             for item in MESSAGES_LOG
             if item["chat_id"] == target_id
-            and datetime.fromisoformat(
-                item["sent_at"]
-            ) >= since
+            and datetime.fromisoformat(item["sent_at"]) >= since
         ]
 
-    downloads.sort(
-        key=lambda item: item["action_time"],
-        reverse=True,
-    )
-
-    messages.sort(
-        key=lambda item: item["sent_at"],
-        reverse=True,
-    )
+    downloads.sort(key=lambda item: item["action_time"], reverse=True)
+    messages.sort(key=lambda item: item["sent_at"], reverse=True)
 
     def fmt(value):
         try:
-            dt = datetime.fromisoformat(
-                value.replace("Z", "+00:00")
-            )
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
 
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
 
-            return dt.astimezone(TEHRAN).strftime(
-                "%Y-%m-%d %H:%M"
-            )
+            return dt.astimezone(TEHRAN).strftime("%Y-%m-%d %H:%M")
         except Exception:
             return str(value)
 
@@ -397,10 +367,7 @@ def factor_last_24h(chat_id):
 
     if downloads:
         for item in downloads:
-            lines.append(
-                f"• {fmt(item['action_time'])} — "
-                f"{item['url'][:60]}"
-            )
+            lines.append(f"• {fmt(item['action_time'])} — {item['url'][:60]}")
     else:
         lines.append("• بدون دانلود")
 
@@ -411,14 +378,17 @@ def factor_last_24h(chat_id):
 
     if messages:
         for item in messages:
-            lines.append(
-                f"• {fmt(item['sent_at'])} — "
-                f"{item['message_text'][:60]}"
-            )
+            lines.append(f"• {fmt(item['sent_at'])} — {item['message_text'][:60]}")
     else:
         lines.append("• بدون پیام")
 
-    return "\n".join(lines)
+    report = "\n".join(lines)
+
+    if len(report) > MAX_REPORT_CHARS:
+        report = report[:MAX_REPORT_CHARS] + "\n… (کوتاه‌شده)"
+
+    return report
+
 
 # ============================================================
 # Soroush API
@@ -442,10 +412,7 @@ def api(method, timeout=60, **params):
 
 
 def send(chat_id, message_text, reply_to=None, keyboard=None):
-    params = {
-        "chat_id": chat_id,
-        "text": message_text,
-    }
+    params = {"chat_id": chat_id, "text": message_text}
 
     if reply_to:
         params["reply_to_message_id"] = reply_to
@@ -467,16 +434,15 @@ def delete_message(chat_id, message_id):
     )
 
 
-def send_video(chat_id, video_path, caption=None, reply_to=None):
-    url = f"{API_BASE}/sendVideo"
+def _send_media(chat_id, file_path, field_name, endpoint, timeout, caption=None, reply_to=None):
+    url = f"{API_BASE}/{endpoint}"
 
     try:
-        with open(video_path, "rb") as file_obj:
-            files = {"video": file_obj}
+        with open(file_path, "rb") as file_obj:
+            files = {field_name: file_obj}
             data = {"chat_id": chat_id}
 
             if caption:
-                # Telegram/Soroush-style media captions are commonly limited.
                 data["caption"] = caption[:1000]
 
             if reply_to:
@@ -486,40 +452,27 @@ def send_video(chat_id, video_path, caption=None, reply_to=None):
                 url,
                 data=data,
                 files=files,
-                timeout=180,
+                timeout=timeout,
             )
             return response.json()
 
     except Exception as exc:
-        print(f"[SEND VIDEO ERROR] {exc}", flush=True)
+        print(f"[{endpoint.upper()} ERROR] {exc}", flush=True)
         return {"ok": False, "description": str(exc)}
+
+
+def send_video(chat_id, video_path, caption=None, reply_to=None):
+    return _send_media(
+        chat_id, video_path, "video", "sendVideo", 180,
+        caption=caption, reply_to=reply_to,
+    )
 
 
 def send_photo(chat_id, photo_path, caption=None, reply_to=None):
-    url = f"{API_BASE}/sendPhoto"
-
-    try:
-        with open(photo_path, "rb") as file_obj:
-            files = {"photo": file_obj}
-            data = {"chat_id": chat_id}
-
-            if caption:
-                data["caption"] = caption[:1000]
-
-            if reply_to:
-                data["reply_to_message_id"] = reply_to
-
-            response = _media_session.post(
-                url,
-                data=data,
-                files=files,
-                timeout=120,
-            )
-            return response.json()
-
-    except Exception as exc:
-        print(f"[SEND PHOTO ERROR] {exc}", flush=True)
-        return {"ok": False, "description": str(exc)}
+    return _send_media(
+        chat_id, photo_path, "photo", "sendPhoto", 120,
+        caption=caption, reply_to=reply_to,
+    )
 
 
 # ============================================================
@@ -556,10 +509,7 @@ def get_prices():
     now_ts = time.time()
 
     with _price_lock:
-        if (
-            _price_cache["data"]
-            and now_ts - _price_cache["ts"] < 60
-        ):
+        if _price_cache["data"] and now_ts - _price_cache["ts"] < 60:
             return _price_cache["data"]
 
     try:
@@ -613,8 +563,8 @@ _INSTA_RE = re.compile(
 )
 
 _INSTA_LINK_RE = re.compile(
-    r"https?://[^\s<>]+?instagram\.com/"
-    r"(?:reel|reels|p|tv|stories)/[^\s<>]+",
+    r"(?:https?://)?(?:www\.)?instagram\.com/"
+    r"(?:reel|reels|p|tv|stories)/[^\s<>\"']+",
     re.IGNORECASE,
 )
 
@@ -623,17 +573,26 @@ def is_instagram_url(text):
     return bool(_INSTA_RE.search(text or ""))
 
 
+def _normalize_instagram_link(link):
+    link = link.strip().rstrip(".,!?،؛)]}>\"'")
+
+    if link and not link.startswith(("http://", "https://")):
+        link = "https://" + link
+
+    return link
+
+
 def extract_instagram_links(text):
     links = []
 
     for match in _INSTA_LINK_RE.finditer(text or ""):
-        link = match.group(0).rstrip(".,!?،؛)]}>\"'")
+        link = _normalize_instagram_link(match.group(0))
         if link and link not in links:
             links.append(link)
 
     if not links and is_instagram_url(text):
-        cleaned = (text or "").strip().rstrip(".,!?،؛)]}>\"'")
-        if cleaned.startswith("http"):
+        cleaned = _normalize_instagram_link(text)
+        if cleaned.startswith(("http://", "https://")):
             links.append(cleaned)
 
     return links
@@ -646,12 +605,12 @@ def extract_instagram_links(text):
 def download_and_send_instagram(chat_id, url, reply_to=None):
     """
     Download media from FastSaver and upload it to Soroush.
-    The temporary 'in progress' message is deleted in finally.
-    Returns True if at least one media item was sent successfully.
+    Returns True if at least one item was sent, False otherwise.
     """
     temp_files = []
     progress_message_id = None
     sent_any = False
+    attempted_any = False
 
     try:
         progress_result = send(
@@ -661,9 +620,7 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
         )
 
         if progress_result.get("ok"):
-            progress_message_id = (
-                progress_result.get("result", {}).get("message_id")
-            )
+            progress_message_id = progress_result.get("result", {}).get("message_id")
 
         response = _session.get(
             FASTSAVER_ENDPOINT,
@@ -680,14 +637,10 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
                 data.get("error", "خطای ناشناخته در دریافت محتوا"),
             )
             send(chat_id, f"⚠️ {error}", reply_to)
-            return None
+            return False
 
         media_type = data.get("type", "")
-        general_caption = (
-            data.get("caption")
-            or data.get("title")
-            or ""
-        )
+        general_caption = data.get("caption") or data.get("title") or ""
 
         items = []
 
@@ -710,91 +663,77 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
         elif media_type in ("video", "image"):
             download_url = data.get("download_url")
             if download_url:
-                items.append((
-                    download_url,
-                    media_type,
-                    general_caption,
-                ))
+                items.append((download_url, media_type, general_caption))
+
+        else:
+            # Fallback: single-item responses with unknown type
+            download_url = data.get("download_url")
+            if download_url:
+                fallback_type = "image" if media_type == "photo" else "video"
+                items.append((download_url, fallback_type, general_caption))
 
         if not items:
             send(chat_id, "⚠️ محتوایی برای این لینک پیدا نشد.", reply_to)
-            return None
+            return False
 
         for download_url, item_type, caption in items:
+            attempted_any = True
             is_video = item_type == "video"
             suffix = ".mp4" if is_video else ".jpg"
 
-            with tempfile.NamedTemporaryFile(
-                suffix=suffix,
-                delete=False,
-            ) as temp_file:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
                 temp_path = temp_file.name
 
             temp_files.append(temp_path)
 
-            media_response = _media_session.get(
-                download_url,
-                stream=True,
-                timeout=(15, 180),
-            )
             try:
-                media_response.raise_for_status()
+                media_response = _media_session.get(
+                    download_url,
+                    stream=True,
+                    timeout=(15, 180),
+                )
+                try:
+                    media_response.raise_for_status()
 
-                with open(temp_path, "wb") as output_file:
-                    for chunk in media_response.iter_content(
-                        chunk_size=1024 * 128
-                    ):
-                        if chunk:
-                            output_file.write(chunk)
-            finally:
-                media_response.close()
+                    with open(temp_path, "wb") as output_file:
+                        for chunk in media_response.iter_content(chunk_size=1024 * 128):
+                            if chunk:
+                                output_file.write(chunk)
+                finally:
+                    media_response.close()
+            except Exception as exc:
+                print(f"[MEDIA DOWNLOAD ERROR] {exc}", flush=True)
+                continue
 
             if os.path.getsize(temp_path) == 0:
                 print("[MEDIA ERROR] Downloaded file is empty.", flush=True)
                 continue
 
             if is_video:
-                result = send_video(
-                    chat_id,
-                    temp_path,
-                    caption=caption or None,
-                    reply_to=reply_to,
-                )
+                result = send_video(chat_id, temp_path, caption=caption or None, reply_to=reply_to)
             else:
-                result = send_photo(
-                    chat_id,
-                    temp_path,
-                    caption=caption or None,
-                    reply_to=reply_to,
-                )
+                result = send_photo(chat_id, temp_path, caption=caption or None, reply_to=reply_to)
 
             if result.get("ok"):
                 sent_any = True
             else:
-                print(
-                    f"[SEND MEDIA FAILED] {result}",
-                    flush=True,
-                )
+                print(f"[SEND MEDIA FAILED] {result}", flush=True)
 
-        return True if sent_any else None
+        return sent_any
 
     except requests.exceptions.Timeout:
         send(chat_id, "⚠️ زمان دریافت محتوا به پایان رسید.", reply_to)
-        return None
+        return sent_any
 
     except requests.exceptions.RequestException as exc:
         print(f"[FASTSAVER NETWORK ERROR] {exc}", flush=True)
         send(chat_id, "⚠️ خطا در ارتباط با سرویس دریافت محتوا.", reply_to)
-        return None
+        return sent_any
 
     except Exception as exc:
         print(f"[INSTAGRAM ERROR] {exc}", flush=True)
-        send(
-            chat_id,
-            "⚠️ هنگام دریافت یا ارسال محتوا خطایی رخ داد.",
-            reply_to,
-        )
-        return None
+        send(chat_id, "⚠️ هنگام دریافت یا ارسال محتوا خطایی رخ داد.", reply_to)
+        return sent_any
 
     finally:
         if progress_message_id:
@@ -812,77 +751,47 @@ def download_and_send_instagram(chat_id, url, reply_to=None):
 
 
 def process_instagram(chat_id, url, msg_id):
-    reserved = False
+    if not try_consume_daily(chat_id):
+        send(
+            chat_id,
+            "⛔ سهمیه دانلود امروز شما تمام شده است.\n\n"
+            f"🔋 محدودیت روزانه: {FREE_LIMIT} دانلود\n"
+            "🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.",
+            msg_id,
+            MAIN_MENU,
+        )
+        return
 
     try:
-        if not try_consume_daily(chat_id):
-            remaining = get_free_remaining(chat_id)
-            send(
-                chat_id,
-                "⛔ سهمیه دانلود امروز شما تمام شده است.\n\n"
-                f"🔋 محدودیت روزانه: {FREE_LIMIT} دانلود\n"
-                "🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.",
-                msg_id,
-                MAIN_MENU,
-            )
-            return
-
-        reserved = True
-
-        success = download_and_send_instagram(
-            chat_id,
-            url,
-            msg_id,
-        )
-
-        if success:
-            log_download(chat_id, url)
-            remaining = get_free_remaining(chat_id)
-
-            send(
-                chat_id,
-                "✅ دریافت و ارسال محتوا با موفقیت انجام شد.\n\n"
-                f"🔋 سهمیه باقی‌مانده امروز: {remaining} از {FREE_LIMIT}",
-                msg_id,
-                MAIN_MENU,
-            )
-            reserved = False
-
-        else:
-            refund_daily_usage(chat_id)
-            reserved = False
-
-            send(
-                chat_id,
-                "⚠️ دریافت یا ارسال محتوا ناموفق بود.\n"
-                "سهمیه دانلود شما کسر نشد.\n\n"
-                "🔁 لطفاً دوباره تلاش کنید.",
-                msg_id,
-                MAIN_MENU,
-            )
-
+        success = download_and_send_instagram(chat_id, url, msg_id)
     except Exception as exc:
         print(f"[PROCESS INSTA ERROR] {exc}", flush=True)
+        success = False
 
-        if reserved:
-            try:
-                refund_daily_usage(chat_id)
-            except Exception as refund_exc:
-                print(f"[QUOTA REFUND ERROR] {refund_exc}", flush=True)
-
-        try:
-            send(
-                chat_id,
-                "⚠️ خطای داخلی هنگام پردازش لینک رخ داد.",
-                msg_id,
-                MAIN_MENU,
-            )
-        except Exception:
-            pass
+    if success:
+        log_download(chat_id, url)
+        remaining = get_free_remaining(chat_id)
+        send(
+            chat_id,
+            "✅ دریافت و ارسال محتوا با موفقیت انجام شد.\n\n"
+            f"🔋 سهمیه باقی‌مانده امروز: {remaining} از {FREE_LIMIT}",
+            msg_id,
+            MAIN_MENU,
+        )
+    else:
+        refund_daily_usage(chat_id)
+        send(
+            chat_id,
+            "⚠️ دریافت یا ارسال محتوا ناموفق بود.\n"
+            "سهمیه دانلود شما کسر نشد.\n\n"
+            "🔁 لطفاً دوباره تلاش کنید.",
+            msg_id,
+            MAIN_MENU,
+        )
 
 
 # ============================================================
-# Bot state and keyboards
+# Bot state (kept for future multi-step flows)
 # ============================================================
 
 USER_STATE = {}
@@ -901,26 +810,6 @@ def set_state(chat_id, value):
         USER_STATE[chat_id] = value
 
 
-MAIN_MENU = {
-    "keyboard": [
-        [{"text": "💰 نرخ دلار و طلا"}],
-        [{"text": "👨‍💻 اطلاعات سازنده"}],
-    ],
-    "resize_keyboard": True,
-    "one_time_keyboard": False,
-}
-
-BACK_MENU = {
-    "keyboard": [[{"text": "🔙 بازگشت به منو"}]],
-    "resize_keyboard": True,
-    "one_time_keyboard": False,
-}
-
-BTN_PRICES = "💰 نرخ دلار و طلا"
-BTN_CREATOR = "👨‍💻 اطلاعات سازنده"
-BTN_BACK = "🔙 بازگشت به منو"
-
-
 # ============================================================
 # Flask health routes
 # ============================================================
@@ -933,23 +822,185 @@ def health_check():
 
 
 # ============================================================
+# Admin command handlers
+# ============================================================
+
+def _handle_admin_command(chat_id, text, message_id):
+    """
+    Returns True if the command was handled by the admin layer.
+    Only invoked when chat_id == ADMIN_ID.
+    """
+    if text == "/users":
+        rows = get_all_users()
+
+        if not rows:
+            send(chat_id, "هنوز کاربری ثبت نشده است.", message_id)
+            return True
+
+        report_lines = [
+            "👥 فهرست کاربران",
+            "───────────────",
+            f"تعداد کل: {len(rows)}",
+        ]
+
+        for row in rows[:50]:
+            blocked = "🚫" if row["is_blocked"] else "✅"
+            name = row["first_name"] or "بدون نام"
+            remaining = get_free_remaining(row["chat_id"])
+            report_lines.append(
+                f"{blocked} {name} | ID: {row['chat_id']} | "
+                f"باقی‌مانده امروز: {remaining}"
+            )
+
+        if len(rows) > 50:
+            report_lines.append(f"\nنمایش ۵۰ کاربر اول از {len(rows)} کاربر.")
+
+        send(chat_id, "\n".join(report_lines), message_id)
+        return True
+
+    if text.startswith("/block "):
+        try:
+            target = int(text.split(maxsplit=1)[1])
+            found = block_user(target, blocked=True)
+            send(
+                chat_id,
+                "✅ کاربر مسدود شد." if found else "⚠️ کاربر در دیتابیس پیدا نشد.",
+                message_id,
+            )
+        except Exception:
+            send(chat_id, "فرمت صحیح: /block 123456789", message_id)
+        return True
+
+    if text.startswith("/unblock "):
+        try:
+            target = int(text.split(maxsplit=1)[1])
+            found = block_user(target, blocked=False)
+            send(
+                chat_id,
+                "✅ کاربر رفع مسدود شد." if found else "⚠️ کاربر در دیتابیس پیدا نشد.",
+                message_id,
+            )
+        except Exception:
+            send(chat_id, "فرمت صحیح: /unblock 123456789", message_id)
+        return True
+
+    if text.startswith("/all"):
+        body = text[len("/all"):].strip()
+
+        if not body:
+            send(chat_id, "فرمت صحیح: /all متن پیام", message_id)
+            return True
+
+        sent_count, failed_count = broadcast_to_all(body)
+        send(
+            chat_id,
+            f"📤 ارسال همگانی تمام شد.\n"
+            f"✅ موفق: {sent_count}\n"
+            f"⚠️ ناموفق: {failed_count}",
+            message_id,
+        )
+        return True
+
+    if text.startswith("/send"):
+        parts = text.split(maxsplit=2)
+
+        if len(parts) < 3:
+            send(chat_id, "فرمت صحیح: /send chatid متن پیام", message_id)
+            return True
+
+        try:
+            target = int(parts[1])
+        except ValueError:
+            send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+            return True
+
+        ok = send_to_one(target, parts[2])
+        send(
+            chat_id,
+            "✅ پیام ارسال شد." if ok else "⚠️ ارسال پیام ناموفق بود.",
+            message_id,
+        )
+        return True
+
+    if text.startswith("/delete"):
+        parts = text.split()
+
+        if len(parts) < 2:
+            send(chat_id, "فرمت:\n/delete all\n/delete chatid", message_id)
+            return True
+
+        if parts[1] == "all":
+            deleted, failed = delete_admin_broadcasts(kind="all")
+            send(
+                chat_id,
+                f"🗑 حذف‌شده: {deleted}\n⚠️ ناموفق: {failed}",
+                message_id,
+            )
+            return True
+
+        try:
+            target = int(parts[1])
+        except ValueError:
+            send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+            return True
+
+        deleted, failed = delete_admin_broadcasts(chat_id=target)
+        send(
+            chat_id,
+            f"🗑 حذف‌شده برای {target}: {deleted}\n⚠️ ناموفق: {failed}",
+            message_id,
+        )
+        return True
+
+    if text.startswith("/factor"):
+        parts = text.split()
+
+        if len(parts) < 2:
+            send(chat_id, "فرمت صحیح: /factor chatid", message_id)
+            return True
+
+        try:
+            target = int(parts[1])
+        except ValueError:
+            send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
+            return True
+
+        send(chat_id, factor_last_24h(target), message_id)
+        return True
+
+    return False
+
+
+# ============================================================
 # Main message handler
 # ============================================================
 
 def handle_message(chat_id, text, message_id, chat_meta):
     is_new = save_user(
-    chat_id,
-    chat_meta.get("first_name", ""),
-    chat_meta.get("username", ""),
+        chat_id,
+        chat_meta.get("first_name", ""),
+        chat_meta.get("username", ""),
     )
 
-    if is_user_blocked(chat_id):
-    
-# ثبت پیام کاربر برای گزارش مدیریتی
+    # Blocked users: notify and stop (admin is never blocked from control).
+    if is_user_blocked(chat_id) and chat_id != ADMIN_ID:
+        send(
+            chat_id,
+            "⛔ دسترسی شما به ربات مسدود شده است.",
+            message_id,
+        )
+        return
+
+    # Log user messages (for admin reports)
     if text and not text.startswith("/"):
         log_message(chat_id, text)
 
-    # Instagram links are handled before ordinary menu messages.
+    # Admin commands (only when admin is configured)
+    if ADMIN_ID and chat_id == ADMIN_ID:
+        if _handle_admin_command(chat_id, text, message_id):
+            return
+
+    # Instagram links
     if is_instagram_url(text):
         links = extract_instagram_links(text)
 
@@ -966,160 +1017,6 @@ def handle_message(chat_id, text, message_id, chat_meta):
             process_instagram(chat_id, link, message_id)
 
         return
-
-    # Admin commands
-    if chat_id == ADMIN_ID:
-
-        if text == "/users":
-            rows = get_all_users()
-
-            if not rows:
-                send(chat_id, "هنوز کاربری ثبت نشده است.", message_id)
-            else:
-                report_lines = [
-                    "👥 فهرست کاربران",
-                    "───────────────",
-                    f"تعداد کل: {len(rows)}",
-                ]
-
-                for row in rows[:50]:
-                    blocked = "🚫" if row["is_blocked"] else "✅"
-                    name = row["first_name"] or "بدون نام"
-                    remaining = get_free_remaining(row["chat_id"])
-                    report_lines.append(
-                        f"{blocked} {name} | ID: {row['chat_id']} | "
-                        f"باقی‌مانده امروز: {remaining}"
-                    )
-
-                if len(rows) > 50:
-                    report_lines.append(
-                        f"\nنمایش ۵۰ کاربر اول از {len(rows)} کاربر."
-                    )
-
-                send(chat_id, "\n".join(report_lines), message_id)
-
-            return
-
-        if text.startswith("/block "):
-            try:
-                target = int(text.split(maxsplit=1)[1])
-                found = block_user(target)
-
-                send(
-                    chat_id,
-                    "✅ کاربر مسدود شد."
-                    if found else "⚠️ کاربر در دیتابیس پیدا نشد.",
-                    message_id,
-                )
-            except Exception:
-                send(chat_id, "فرمت صحیح: /block 123456789", message_id)
-
-            return
-
-        if text.startswith("/all"):
-            body = text[len("/all"):].strip()
-
-            if not body:
-                send(chat_id, "فرمت صحیح: /all متن پیام", message_id)
-                return
-
-            sent_count, failed_count = broadcast_to_all(body)
-
-            send(
-                chat_id,
-                f"📤 ارسال همگانی تمام شد.\n"
-                f"✅ موفق: {sent_count}\n"
-                f"⚠️ ناموفق: {failed_count}",
-                message_id,
-            )
-            return
-
-        if text.startswith("/send"):
-            parts = text.split(maxsplit=2)
-
-            if len(parts) < 3:
-                send(
-                    chat_id,
-                    "فرمت صحیح: /send chatid متن پیام",
-                    message_id,
-                )
-                return
-
-            try:
-                target = int(parts[1])
-            except ValueError:
-                send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
-                return
-
-            ok = send_to_one(target, parts[2])
-            send(
-                chat_id,
-                "✅ پیام ارسال شد." if ok else "⚠️ ارسال پیام ناموفق بود.",
-                message_id,
-            )
-            return
-
-        if text.strip() == "/delete all":
-            deleted, failed = delete_admin_broadcasts(kind="all")
-            send(
-                chat_id,
-                f"🗑 حذف‌شده: {deleted}\n⚠️ ناموفق: {failed}",
-                message_id,
-            )
-            return
-
-        if text.startswith("/delete"):
-            parts = text.split()
-
-            if len(parts) < 2:
-                send(
-                    chat_id,
-                    "فرمت:\n/delete all\n/delete chatid",
-                    message_id,
-                )
-                return
-
-            if parts[1] == "all":
-                deleted, failed = delete_admin_broadcasts(kind="all")
-                send(
-                    chat_id,
-                    f"🗑 حذف‌شده: {deleted}\n⚠️ ناموفق: {failed}",
-                    message_id,
-                )
-            else:
-                try:
-                    target = int(parts[1])
-                except ValueError:
-                    send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
-                    return
-
-                deleted, failed = delete_admin_broadcasts(
-                    chat_id=target
-                )
-                send(
-                    chat_id,
-                    f"🗑 حذف‌شده برای {target}: {deleted}\n"
-                    f"⚠️ ناموفق: {failed}",
-                    message_id,
-                )
-
-            return
-
-        if text.startswith("/factor"):
-            parts = text.split()
-
-            if len(parts) < 2:
-                send(chat_id, "فرمت صحیح: /factor chatid", message_id)
-                return
-
-            try:
-                target = int(parts[1])
-            except ValueError:
-                send(chat_id, "شناسه کاربر باید عدد باشد.", message_id)
-                return
-
-            send(chat_id, factor_last_24h(target), message_id)
-            return
 
     # Profanity filter
     try:
@@ -1139,10 +1036,7 @@ def handle_message(chat_id, text, message_id, chat_meta):
         set_state(chat_id, STATE_MAIN)
 
         remaining = get_free_remaining(chat_id)
-        quota_text = (
-            f"🆓 سهمیه امروز: {remaining} از {FREE_LIMIT} دانلود"
-        )
-
+        quota_text = f"🆓 سهمیه امروز: {remaining} از {FREE_LIMIT} دانلود"
         name = chat_meta.get("first_name") or "دوست عزیز"
 
         if is_new:
@@ -1169,21 +1063,16 @@ def handle_message(chat_id, text, message_id, chat_meta):
     # Back to main menu
     if text == BTN_BACK:
         set_state(chat_id, STATE_MAIN)
-        send(
-            chat_id,
-            "🏠 به منوی اصلی بازگشتید.",
-            message_id,
-            MAIN_MENU,
-        )
+        send(chat_id, "🏠 به منوی اصلی بازگشتید.", message_id, MAIN_MENU)
         return
 
-    # Price menu
+    # Prices
     if text == BTN_PRICES:
         set_state(chat_id, STATE_MAIN)
         send(chat_id, get_prices(), message_id, MAIN_MENU)
         return
 
-    # Creator information
+    # Creator info
     if text == BTN_CREATOR:
         set_state(chat_id, STATE_MAIN)
         send(
@@ -1198,7 +1087,7 @@ def handle_message(chat_id, text, message_id, chat_meta):
         )
         return
 
-    # Any other text
+    # Fallback
     send(
         chat_id,
         "⚠️ لطفاً یکی از گزینه‌های منو را انتخاب کنید.\n\n"
@@ -1230,8 +1119,8 @@ def safe_handle(chat_id, text, message_id, chat_meta):
                 message_id,
                 MAIN_MENU,
             )
-        except Exception:
-            pass
+        except Exception as send_exc:
+            print(f"[HANDLE ERROR NOTIFY FAIL] {send_exc}", flush=True)
 
 
 def bot_loop():
@@ -1253,7 +1142,11 @@ def bot_loop():
                 continue
 
             for update in result.get("result", []):
-                offset = update["update_id"] + 1
+                update_id = update.get("update_id")
+                if update_id is None:
+                    continue
+
+                offset = update_id + 1
 
                 message = update.get("message")
                 if not message:
@@ -1294,15 +1187,15 @@ def bot_loop():
 
 if __name__ == "__main__":
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN environment variable is missing."
-        )
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
 
     if not FASTSAVER_API_KEY:
-        raise RuntimeError(
-            "FASTSAVER_API_KEY environment variable is missing."
-        )
+        raise RuntimeError("FASTSAVER_API_KEY environment variable is missing.")
 
+    if ADMIN_ID:
+        print(f"[CONFIG] Admin ID: {ADMIN_ID}", flush=True)
+    else:
+        print("[CONFIG WARNING] ADMIN_ID is not configured; admin panel disabled.", flush=True)
 
     threading.Thread(
         target=bot_loop,
