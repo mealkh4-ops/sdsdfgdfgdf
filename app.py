@@ -1,5 +1,6 @@
 import os
 import re
+import socket
 import time
 import threading
 import requests
@@ -31,6 +32,10 @@ FASTSAVER_ENDPOINT = "https://api.fastsaver.io/v1/fetch"
 FREE_LIMIT = 20
 TEHRAN = ZoneInfo("Asia/Tehran")
 
+# Soroush Plus documented limit for bot video uploads.
+MAX_VIDEO_BYTES = 50 * 1024 * 1024
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+
 MAX_ACTIVITY_LOGS = 5000
 MAX_MESSAGE_LOGS = 5000
 MAX_BROADCAST_LOGS = 5000
@@ -44,6 +49,22 @@ profanity_filter = ProfanityFilter(WordList.persian_default())
 # HTTP sessions (tuned for parallel media transfer)
 # ============================================================
 
+class KeepAliveAdapter(HTTPAdapter):
+    """
+    HTTPAdapter with aggressive TCP keep-alive so long uploads are not
+    killed by intermediate NAT/firewalls during idle write windows.
+    """
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["socket_options"] = [
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6),
+        ]
+        super().init_poolmanager(*args, **kwargs)
+
+
 def _build_session(pool_size=20, retries=2):
     session = requests.Session()
     session.headers.update({"Connection": "keep-alive"})
@@ -55,7 +76,7 @@ def _build_session(pool_size=20, retries=2):
         allowed_methods=frozenset(["GET", "POST"]),
     )
 
-    adapter = HTTPAdapter(
+    adapter = KeepAliveAdapter(
         pool_connections=pool_size,
         pool_maxsize=pool_size,
         max_retries=retry,
@@ -70,6 +91,7 @@ def _build_session(pool_size=20, retries=2):
 _session = _build_session(pool_size=20, retries=2)
 
 # Media transfer (CDN download + Soroush upload)
+# Only one retry: re-uploading large bodies automatically is dangerous.
 _media_session = _build_session(pool_size=30, retries=1)
 
 
@@ -472,14 +494,14 @@ def _post_media(
     mime_type,
     caption=None,
     reply_to=None,
-    timeout=(15, 600),
+    timeout=(30, 900),
 ):
     """
     Send a media file to Soroush.
 
     file_obj can be:
       - a path (str/bytes/PathLike): opened here
-      - a file-like object: used as-is (e.g. streaming wrapper)
+      - a file-like object: used as-is (streaming wrapper)
     """
     url = f"{API_BASE}/{endpoint}"
     should_close = False
@@ -506,6 +528,14 @@ def _post_media(
         )
         return response.json()
 
+    except requests.exceptions.Timeout as exc:
+        print(f"[{endpoint.upper()} TIMEOUT] {exc}", flush=True)
+        return {
+            "ok": False,
+            "description": "upload timeout",
+            "timed_out": True,
+        }
+
     except Exception as exc:
         print(f"[{endpoint.upper()} ERROR] {exc}", flush=True)
         return {"ok": False, "description": str(exc)}
@@ -528,7 +558,7 @@ def send_video(chat_id, video_source, caption=None, reply_to=None):
         mime_type="video/mp4",
         caption=caption,
         reply_to=reply_to,
-        timeout=(15, 600),
+        timeout=(30, 900),
     )
 
 
@@ -542,7 +572,7 @@ def send_photo(chat_id, photo_source, caption=None, reply_to=None):
         mime_type="image/jpeg",
         caption=caption,
         reply_to=reply_to,
-        timeout=(15, 300),
+        timeout=(30, 600),
     )
 
 
@@ -752,15 +782,39 @@ def _stream_one_item(chat_id, download_url, item_type, caption, reply_to):
     Returns True on success, False otherwise.
     """
     is_video = item_type == "video"
+    max_bytes = MAX_VIDEO_BYTES if is_video else MAX_PHOTO_BYTES
 
     try:
         media_response = _media_session.get(
             download_url,
             stream=True,
-            timeout=(15, 300),
+            timeout=(30, 600),
             headers={"User-Agent": "Mozilla/5.0"},
         )
         media_response.raise_for_status()
+
+        # Reject oversized media before opening an upload connection.
+        content_length = media_response.headers.get("Content-Length")
+        if content_length:
+            try:
+                declared_size = int(content_length)
+            except ValueError:
+                declared_size = 0
+
+            if declared_size > max_bytes:
+                print(
+                    f"[MEDIA SKIP] {item_type} too large: "
+                    f"{declared_size} > {max_bytes} bytes",
+                    flush=True,
+                )
+                media_response.close()
+                send(
+                    chat_id,
+                    f"⚠️ حجم این {item_type} بیش از حد مجاز "
+                    f"({max_bytes // (1024 * 1024)} مگابایت) است.",
+                    reply_to,
+                )
+                return False
 
         # Peek to avoid sending an empty body
         first_chunk = next(media_response.iter_content(1024), None)
@@ -769,11 +823,26 @@ def _stream_one_item(chat_id, download_url, item_type, caption, reply_to):
             media_response.close()
             return False
 
+        # Track how many bytes pass through to enforce the limit
+        # even if the server does not send Content-Length.
+        bytes_sent = {"count": 0}
+        limit_hit = {"value": False}
+
         def combined_stream():
+            bytes_sent["count"] += len(first_chunk)
             yield first_chunk
+
             for chunk in media_response.iter_content(1024 * 128):
-                if chunk:
-                    yield chunk
+                if not chunk:
+                    continue
+
+                bytes_sent["count"] += len(chunk)
+
+                if bytes_sent["count"] > max_bytes:
+                    limit_hit["value"] = True
+                    return
+
+                yield chunk
 
         stream = _StreamWrapper(combined_stream())
 
@@ -796,8 +865,27 @@ def _stream_one_item(chat_id, download_url, item_type, caption, reply_to):
             except Exception:
                 pass
 
+        if limit_hit["value"]:
+            send(
+                chat_id,
+                f"⚠️ حجم این {item_type} بیش از حد مجاز "
+                f"({max_bytes // (1024 * 1024)} مگابایت) است.",
+                reply_to,
+            )
+            return False
+
         if result.get("ok"):
             return True
+
+        # Distinguish upload timeout for better user feedback.
+        if result.get("timed_out"):
+            send(
+                chat_id,
+                "⚠️ زمان آپلود به سرور به پایان رسید.\n"
+                "لطفاً بعداً دوباره تلاش کنید یا ویدیوی کوتاه‌تری بفرستید.",
+                reply_to,
+            )
+            return False
 
         print(f"[SEND MEDIA FAILED] {result}", flush=True)
         return False
