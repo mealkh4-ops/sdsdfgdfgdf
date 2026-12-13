@@ -1,0 +1,7 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "soroush-instagram-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-13",
+  "observability": { "enabled": true }
+}
