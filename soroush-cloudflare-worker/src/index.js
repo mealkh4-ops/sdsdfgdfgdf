@@ -140,13 +140,36 @@ function isInstagram(value) {
 }
 
 function extractYouTubeUrl(value) {
-  const match = String(value || "").match(
-    /https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?v=[\w-]+|shorts\/[\w-]+|live\/[\w-]+)|youtu\.be\/[\w-]+)/i
-  );
+  // Accept links with or without a scheme and any order of watch query params.
+  const candidates = String(value || '').match(
+    /(?:https?:\/\/)?(?:(?:www|m|music)\.)?youtube\.com\/[^\s<>"']+|(?:https?:\/\/)?(?:www\.)?youtu\.be\/[^\s<>"']+/ig
+  ) || [];
 
-  return match
-    ? match[0].replace(/[.,!?،؛)\]}>\"']+$/g, "")
-    : null;
+  for (const candidate of candidates) {
+    const cleaned = candidate.replace(/[.,!?،؛)\]}>'"]+$/g, '');
+    let parsed;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+    } catch {
+      continue;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be', 'www.youtu.be'].includes(host)) continue;
+
+    let videoId = '';
+    if (host.includes('youtu.be')) {
+      videoId = parsed.pathname.split('/').filter(Boolean)[0] || '';
+    } else if (parsed.pathname === '/watch') {
+      videoId = parsed.searchParams.get('v') || '';
+    } else {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (['shorts', 'live', 'embed', 'v'].includes(parts[0])) videoId = parts[1] || '';
+    }
+
+    if (/^[\w-]{6,}$/.test(videoId)) return parsed.toString();
+  }
+  return null;
 }
 
 // --------------------------------------------------
@@ -1089,7 +1112,7 @@ async function handleMessage(env, message) {
   const chat = message.chat || {};
   const chatId = chat.id;
   const messageId = message.message_id;
-  const value = (message.text || "").trim();
+  const value = (message.text || message.caption || "").trim();
 
   if (chatId == null || messageId == null || !value) {
     return;
