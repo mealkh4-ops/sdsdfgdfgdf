@@ -1,5 +1,6 @@
 const API = "https://api.splus.ir/bot";
 const FASTSAVER = "https://api.fastsaver.io/v1/fetch";
+const MAX_YOUTUBE_DURATION = 20 * 60;
 const FREE_LIMIT = 20;
 // Process-local memory only: data is temporary and may reset between Worker isolates.
 const USERS = new Map();
@@ -55,6 +56,10 @@ function extractInstagramLinks(value) {
 }
 function isInstagram(value) {
   return /(?:https?:\/\/)?(?:www\.)?instagram\.com\/(?:reel|reels|p|tv|stories)\//i.test(value || "");
+}
+function extractYouTubeUrl(value) {
+  const match = String(value || "").match(/https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?v=[\w-]+|shorts\/[\w-]+|live\/[\w-]+)|youtu\.be\/[\w-]+)/i);
+  return match ? match[0].replace(/[.,!?،؛)\]}>\"']+$/g, "") : null;
 }
 async function splus(env, method, params={}) {
   const res = await fetch(`${API}${env.BOT_TOKEN}/${method}`, {
@@ -216,6 +221,100 @@ async function processInstagram(env, chatId, url, messageId) {
       messageId, MAIN_MENU);
   }
 }
+
+// YouTube flow via FastSaver API. Use only videos the requester owns or is authorized to download.
+async function fastSaverYouTubeInfo(env, url) {
+  const endpoint = `https://api.fastsaver.io/v1/youtube/info?url=${encodeURIComponent(url)}`;
+  const response = await fetch(endpoint, {headers:{"X-Api-Key":env.FASTSAVER_API_KEY}});
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.ok) {
+    const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || body);
+    throw new Error(detail || `FastSaver info HTTP ${response.status}`);
+  }
+  return body;
+}
+async function fastSaverYouTubeDownload(env, url, format) {
+  const response = await fetch("https://api.fastsaver.io/v1/youtube/download", {
+    method:"POST",
+    headers:{"X-Api-Key":env.FASTSAVER_API_KEY,"content-type":"application/json"},
+    body:JSON.stringify({url, format})
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.ok) {
+    const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || body);
+    throw new Error(detail || `FastSaver download HTTP ${response.status}`);
+  }
+  return body;
+}
+async function processYouTube(env, chatId, url, messageId) {
+  if (!env.FASTSAVER_API_KEY) {
+    await send(env, chatId, "⚠️ کلید FASTSAVER_API_KEY در تنظیمات Worker ثبت نشده است.", messageId, MAIN_MENU);
+    return;
+  }
+  if (!(await consumeQuota(env, chatId))) {
+    await send(env, chatId,
+      `⛔ سهمیه دانلود امروز شما تمام شده است.\n\n🔋 محدودیت روزانه: ${FREE_LIMIT} دانلود\n🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.`,
+      messageId, MAIN_MENU);
+    return;
+  }
+  let progressId = null;
+  try {
+    const progress = await send(env, chatId, "🔎 در حال بررسی مدت و حجم ویدئو...", messageId);
+    progressId = progress?.result?.message_id || null;
+
+    const info = await fastSaverYouTubeInfo(env, url);
+    if (info.is_post) throw new Error("این لینک پست انجمن یوتیوب است، نه ویدئوی معمولی؛ فعلاً فقط ویدئوهای معمولی پشتیبانی می‌شوند.");
+    const duration = Number(info.duration);
+    if (!Number.isFinite(duration) || duration < 0) throw new Error("مدت‌زمان ویدئو از FastSaver دریافت نشد.");
+    if (duration > MAX_YOUTUBE_DURATION) throw new Error("⛔ مدت ویدئو بیشتر از ۲۰ دقیقه است؛ دانلود و ارسال انجام نمی‌شود.");
+
+    const formats = Array.isArray(info.formats) ? info.formats : [];
+    const findFormat = (name) => formats.find(x => String(x.format || "").toLowerCase() === name && (x.type === "video" || !x.type));
+    const f720 = findFormat("720p");
+    const f480 = findFormat("480p");
+    const size720 = Number(f720?.filesize || 0);
+    const size480 = Number(f480?.filesize || 0);
+    let selected = null;
+    if (f720 && (!size720 || size720 <= MAX_VIDEO)) selected = "720p";
+    else if (f480 && (!size480 || size480 <= MAX_VIDEO)) selected = "480p";
+
+    if (!selected) {
+      const biggestKnown = Math.max(size720, size480);
+      const sizeText = biggestKnown ? `${(biggestKnown / 1024 / 1024).toFixed(1)} مگابایت` : "بیش از ۵۰ مگابایت یا نامشخص";
+      await refundQuota(env, chatId);
+      await send(env, chatId,
+        `⚠️ حجم ویدئو در کیفیت‌های ۷۲۰ و ۴۸۰ مناسب ارسال نیست.\nحجم گزارش‌شده: ${sizeText}\n\nبه همین دلیل هیچ فایلی آپلود نشد و سهمیه شما کسر نشد.`,
+        messageId, MAIN_MENU);
+      return;
+    }
+
+    const downloaded = await fastSaverYouTubeDownload(env, url, selected);
+    const actualDuration = Number(downloaded.duration || duration);
+    if (actualDuration > MAX_YOUTUBE_DURATION) throw new Error("⛔ مدت ویدئو بیشتر از ۲۰ دقیقه است؛ ارسال انجام نمی‌شود.");
+    if (!downloaded.download_url) throw new Error("FastSaver لینک مستقیم فایل را برنگرداند.");
+
+    const selectedFormat = selected;
+    await sendMedia(env, chatId, {
+      url:downloaded.download_url, type:"video",
+      caption:String(info.title || downloaded.filename || `ویدئوی یوتیوب (${selectedFormat})`).slice(0,900)
+    }, messageId);
+    logActivity(chatId, url);
+    await send(env, chatId,
+      `✅ ویدئو با کیفیت ${selectedFormat} ارسال شد.\n\n🔋 سهمیه باقی‌مانده امروز: ${await remaining(env,chatId)} از ${FREE_LIMIT}`,
+      messageId, MAIN_MENU);
+  } catch (e) {
+    await refundQuota(env, chatId);
+    console.log("YOUTUBE_ERROR", String(e));
+    const message = String(e.message || e);
+    const friendly = /بیش از 50|بیش از ۵۰|حجم .*بیش/i.test(message)
+      ? `⚠️ حجم فایل از سقف ۵۰ مگابایت بیشتر است؛ آپلود انجام نشد.\n${message}`
+      : `⚠️ دریافت یا ارسال ویدئو ناموفق بود.\n${message.slice(0,400)}`;
+    await send(env, chatId, `${friendly}\nسهمیه دانلود شما کسر نشد.`, messageId, MAIN_MENU);
+  } finally {
+    if (progressId) await deleteMessage(env, chatId, progressId);
+  }
+}
+
 async function adminCommand(env, chatId, value, messageId) {
   if (value === "/users") {
     const users=[...USERS.values()].slice(-50);
@@ -271,6 +370,8 @@ async function handleMessage(env, message) {
   if (String(chatId)===String(env.ADMIN_ID) && env.ADMIN_ID) {
     if (await adminCommand(env,chatId,value,messageId)) return;
   }
+  const youtubeUrl = extractYouTubeUrl(value);
+  if (youtubeUrl) { await processYouTube(env, chatId, youtubeUrl, messageId); return; }
   if (isInstagram(value)) {
     const links = extractInstagramLinks(value);
     if (!links.length) { await send(env,chatId,"⚠️ لینک اینستاگرام معتبر تشخیص داده نشد.",messageId,MAIN_MENU); return; }
@@ -281,8 +382,8 @@ async function handleMessage(env, message) {
     const rem = await remaining(env,chatId);
     const name = chat.first_name || "دوست عزیز";
     const welcome = isNew
-      ? `${greeting()} ${name} عزیز 🌟\nبه ربات خوش آمدید!\n🕐 ${tehranDateTime()}\n───────────────\n🆓 سهمیه امروز: ${rem} از ${FREE_LIMIT} دانلود\n\n💡 لینک ریلز، پست یا محتوای عمومی اینستاگرام را ارسال کنید تا دریافت و برایتان ارسال شود.\n\nاز منوی زیر هم می‌توانید استفاده کنید:`
-      : `سلام دوباره ${name} 👋\n🆓 سهمیه امروز: ${rem} از ${FREE_LIMIT} دانلود\n\n💡 لینک اینستاگرام را ارسال کنید تا دریافت شود.`;
+      ? `${greeting()} ${name} عزیز 🌟\nبه ربات خوش آمدید!\n🕐 ${tehranDateTime()}\n───────────────\n🆓 سهمیه امروز: ${rem} از ${FREE_LIMIT} دانلود\n\n💡 لینک محتوای عمومی اینستاگرام یا لینک ویدئوی یوتیوبِ متعلق به خودتان/دارای مجوز را ارسال کنید تا بررسی شود.\n\nاز منوی زیر هم می‌توانید استفاده کنید:`
+      : `سلام دوباره ${name} 👋\n🆓 سهمیه امروز: ${rem} از ${FREE_LIMIT} دانلود\n\n💡 لینک اینستاگرام یا ویدئوی یوتیوبِ مجاز را ارسال کنید تا بررسی شود.`;
     await send(env,chatId,welcome,messageId,MAIN_MENU); return;
   }
   if (value===BTN_BACK) { await send(env,chatId,"🏠 به منوی اصلی بازگشتید.",messageId,MAIN_MENU); return; }
@@ -290,7 +391,7 @@ async function handleMessage(env, message) {
   if (value===BTN_CREATOR) {
     await send(env,chatId,"👨‍💻 اطلاعات سازنده\n───────────────\nتوسعه‌دهنده: @akh_133\n📩 ارتباط و پشتیبانی: @akh_133\n───────────────",messageId,MAIN_MENU); return;
   }
-  await send(env,chatId,"⚠️ لطفاً یکی از گزینه‌های منو را انتخاب کنید.\n\n💡 برای دریافت محتوا، لینک اینستاگرام را ارسال کنید.",messageId,MAIN_MENU);
+  await send(env,chatId,"⚠️ لطفاً یکی از گزینه‌های منو را انتخاب کنید.\n\n💡 برای دریافت محتوا، لینک اینستاگرام یا ویدئوی یوتیوبِ مجاز را ارسال کنید.",messageId,MAIN_MENU);
 }
 export default {
   async fetch(request, env, ctx) {
