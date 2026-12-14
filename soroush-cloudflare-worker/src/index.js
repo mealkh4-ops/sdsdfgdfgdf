@@ -7,6 +7,26 @@ const USERS = new Map();
 const QUOTAS = new Map();
 const ACTIVITY = new Map();
 const MESSAGE_LOGS = new Map();
+// Short-lived webhook deduplication. The webhook is acknowledged immediately,
+// while long-running downloads continue in ctx.waitUntil().
+const SEEN_UPDATES = new Map();
+const UPDATE_TTL_MS = 10 * 60 * 1000;
+function claimUpdate(update, message) {
+  const now = Date.now();
+  for (const [key, expiresAt] of SEEN_UPDATES) {
+    if (expiresAt <= now) SEEN_UPDATES.delete(key);
+  }
+  const identity = update?.update_id != null
+    ? `update:${update.update_id}`
+    : `message:${message?.chat?.id}:${message?.message_id}`;
+  if (SEEN_UPDATES.has(identity)) return false;
+  SEEN_UPDATES.set(identity, now + UPDATE_TTL_MS);
+  // Bound memory use if the isolate handles a large number of updates.
+  while (SEEN_UPDATES.size > 2000) {
+    SEEN_UPDATES.delete(SEEN_UPDATES.keys().next().value);
+  }
+  return true;
+}
 const MAX_VIDEO = 50 * 1024 * 1024;
 const MAX_PHOTO = 10 * 1024 * 1024;
 
@@ -412,12 +432,22 @@ export default {
       try { update = await request.json(); } catch { return text("Invalid JSON",400); }
       const message = update.message || update.edited_message;
       if (message) {
-        try { await handleMessage(env,message); }
-        catch (e) {
-          console.log("HANDLE_ERROR",String(e));
-          const chatId = message.chat?.id;
-          if (chatId != null) await send(env,chatId,"⚠️ خطای داخلی رخ داد. لطفاً دوباره تلاش کنید.",message.message_id,MAIN_MENU);
-        }
+        // Claim the update before starting work so webhook retries do not
+        // launch the same download several times in this Worker isolate.
+        if (!claimUpdate(update, message)) return json({ok:true, duplicate:true});
+        // Acknowledge Soroush immediately. Downloading and uploading can take
+        // longer than the webhook timeout; doing it inline causes redelivery.
+        ctx.waitUntil((async () => {
+          try { await handleMessage(env,message); }
+          catch (e) {
+            console.log("HANDLE_ERROR",String(e));
+            const chatId = message.chat?.id;
+            if (chatId != null) {
+              try { await send(env,chatId,"⚠️ خطای داخلی رخ داد. لطفاً دوباره تلاش کنید.",message.message_id,MAIN_MENU); }
+              catch (sendError) { console.log("HANDLE_ERROR_REPLY",String(sendError)); }
+            }
+          }
+        })());
       }
       return json({ok:true});
     }
