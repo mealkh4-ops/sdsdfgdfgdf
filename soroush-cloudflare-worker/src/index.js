@@ -701,7 +701,89 @@ async function fastSaverYouTubeDownload(env, url, format) {
   }
   return fastSaverJson(response, "خطای دانلود از FastSaver");
 }
+// --------------------------------------------------
+// YouTube format helpers
+// --------------------------------------------------
 
+function findYouTubeFormat(formats, quality) {
+  if (!Array.isArray(formats)) return null;
+
+  const targetHeight = Number(
+    String(quality).match(/\d+/)?.[0]
+  );
+
+  if (!targetHeight) return null;
+
+  for (const format of formats) {
+    if (!format || typeof format !== "object") continue;
+
+    const candidates = [
+      format.quality,
+      format.quality_label,
+      format.qualityLabel,
+      format.resolution,
+      format.height,
+      format.format,
+      format.name
+    ];
+
+    const matches = candidates.some(value => {
+      if (value == null) return false;
+
+      const normalized = String(value).toLowerCase();
+
+      if (normalized === `${targetHeight}p`) return true;
+
+      const heightMatch = normalized.match(/(?:^|\D)(\d{3,4})p?(?:\D|$)/);
+
+      return heightMatch &&
+        Number(heightMatch[1]) === targetHeight;
+    });
+
+    if (matches) return format;
+  }
+
+  return null;
+}
+
+function parseFileSize(value) {
+  if (value == null || value === "") return null;
+
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0
+      ? value
+      : null;
+  }
+
+  const input = String(value)
+    .trim()
+    .replace(/,/g, "");
+
+  const match = input.match(
+    /^(\d+(?:\.\d+)?)\s*(bytes?|b|kb|kib|mb|mib|gb|gib)?$/i
+  );
+
+  if (!match) return null;
+
+  const amount = Number(match[1]);
+  const unit = (match[2] || "bytes").toLowerCase();
+
+  if (!Number.isFinite(amount) || amount < 0) return null;
+
+  const multipliers = {
+    b: 1,
+    byte: 1,
+    bytes: 1,
+    kb: 1000,
+    kib: 1024,
+    mb: 1000 ** 2,
+    mib: 1024 ** 2,
+    gb: 1000 ** 3,
+    gib: 1024 ** 3
+  };
+
+  return amount * multipliers[unit];
+}
 // --------------------------------------------------
 // YouTube processing
 // --------------------------------------------------
