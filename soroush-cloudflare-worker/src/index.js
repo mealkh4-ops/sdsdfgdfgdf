@@ -627,32 +627,45 @@ ${String(error.message || error).slice(0, 500)}
 
 async function fastSaverJson(response, label) {
   const raw = await response.text();
+  const requestId = response.headers.get("x-request-id") ||
+    response.headers.get("cf-ray") || "unknown";
+
+  // Do not log API keys or request headers. The response body is truncated.
+  console.log("FASTSAVER_RESPONSE", JSON.stringify({
+    label,
+    status: response.status,
+    ok: response.ok,
+    requestId,
+    body: raw.slice(0, 2000)
+  }));
+
   let body;
   try {
     body = raw ? JSON.parse(raw) : {};
   } catch {
-    throw new Error(`${label}: پاسخ FastSaver JSON معتبر نیست (HTTP ${response.status}).`);
+    throw new Error(`${label}: پاسخ JSON معتبر نیست؛ HTTP ${response.status}`);
   }
 
-  // FastSaver documents an { ok, detail } envelope. Do not treat HTTP 200
-  // with ok:false as a successful response.
   if (!response.ok || body.ok !== true) {
     const detail = body.detail || body.error || body.message || `HTTP ${response.status}`;
-    throw new Error(`${label}: ${String(detail).slice(0, 350)}`);
+    throw new Error(`${label}: ${String(detail).slice(0, 350)} | HTTP ${response.status} | Request: ${requestId}`);
   }
   return body;
 }
 
 async function fastSaverYouTubeInfo(env, url) {
-  if (!env.FASTSAVER_API_KEY) throw new Error("کلید FASTSAVER_API_KEY تنظیم نشده است.");
+  if (!env.FASTSAVER_API_KEY) {
+    throw new Error("کلید FASTSAVER_API_KEY تنظیم نشده است.");
+  }
   const endpoint = `https://api.fastsaver.io/v1/youtube/info?url=${encodeURIComponent(url)}`;
   let response;
   try {
     response = await fetch(endpoint, {
       method: "GET",
-      headers: { "X-Api-Key": env.FASTSAVER_API_KEY, "Accept": "application/json" },
-      // A bounded timeout ensures the user receives a useful error instead of
-      // an indefinitely pending progress message.
+      headers: {
+        "X-Api-Key": env.FASTSAVER_API_KEY,
+        "Accept": "application/json"
+      },
       signal: AbortSignal.timeout(25000)
     });
   } catch (error) {
@@ -665,6 +678,9 @@ async function fastSaverYouTubeInfo(env, url) {
 }
 
 async function fastSaverYouTubeDownload(env, url, format) {
+  if (!env.FASTSAVER_API_KEY) {
+    throw new Error("کلید FASTSAVER_API_KEY تنظیم نشده است.");
+  }
   let response;
   try {
     response = await fetch("https://api.fastsaver.io/v1/youtube/download", {
@@ -675,8 +691,7 @@ async function fastSaverYouTubeDownload(env, url, format) {
         "Accept": "application/json"
       },
       body: JSON.stringify({ url, format }),
-      // FastSaver documents a 30-second ceiling for this endpoint.
-      signal: AbortSignal.timeout(35000)
+      signal: AbortSignal.timeout(29000)
     });
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
@@ -685,48 +700,6 @@ async function fastSaverYouTubeDownload(env, url, format) {
     throw new Error(`ارتباط دانلود با FastSaver ناموفق بود: ${error?.message || error}`);
   }
   return fastSaverJson(response, "خطای دانلود از FastSaver");
-}
-
-// Parse byte sizes, including strings such as "42 MB".
-function parseFileSize(value) {
-  if (value == null || value === "") return null;
-
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value > 0
-      ? value
-      : null;
-  }
-
-  const match = String(value)
-    .trim()
-    .toUpperCase()
-    .match(/^([\d.]+)\s*(B|KB|MB|GB)?$/);
-
-  if (!match) return null;
-
-  const amount = Number(match[1]);
-  const unit = match[2] || "B";
-
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return null;
-  }
-
-  const multipliers = {
-    B: 1,
-    KB: 1024,
-    MB: 1024 ** 2,
-    GB: 1024 ** 3
-  };
-
-  return amount * multipliers[unit];
-}
-
-function findYouTubeFormat(formats, name) {
-  if (!Array.isArray(formats)) return undefined;
-  return formats.find(item =>
-    String(item?.format || "").trim().toLowerCase() === name.toLowerCase() &&
-    String(item?.type || "video").toLowerCase() === "video"
-  );
 }
 
 // --------------------------------------------------
@@ -802,51 +775,59 @@ async function processYouTube(env, chatId, url, messageId) {
       ? info.formats
       : [];
 
-    // Prefer the best available quality that can fit the bot upload limit.
-    // FastSaver may omit 720p/480p entirely, while still offering 360p or lower.
-    const qualityOrder = ["720p", "480p", "360p", "240p", "144p"];
-    const candidates = qualityOrder
-      .map(format => ({ format, info: findYouTubeFormat(formats, format) }))
-      .filter(item => item.info);
+    const f720 = findYouTubeFormat(formats, "720p");
+    const f480 = findYouTubeFormat(formats, "480p");
 
-    if (!candidates.length) {
-      throw new Error("FastSaver هیچ فرمت ویدئویی قابل دانلودی برنگرداند.");
+    if (!f720 && !f480) {
+      throw new Error(
+        "کیفیت‌های ۷۲۰ و ۴۸۰ برای این ویدئو در دسترس نیستند."
+      );
     }
 
-    const eligibleCandidates = candidates.filter(({ info: formatInfo }) => {
-      const size = parseFileSize(formatInfo.filesize);
-      return size === null || size <= MAX_VIDEO;
-    });
+    const size720 = parseFileSize(f720?.filesize);
+    const size480 = parseFileSize(f480?.filesize);
 
-    if (!eligibleCandidates.length) {
+    let selected = null;
+
+    if (f720 && (size720 === null || size720 <= MAX_VIDEO)) {
+      selected = "720p";
+    } else if (f480 && (size480 === null || size480 <= MAX_VIDEO)) {
+      selected = "480p";
+    }
+
+    if (!selected) {
       await refundOnce();
-      const knownSizes = candidates
-        .map(({ info: formatInfo }) => parseFileSize(formatInfo.filesize))
-        .filter(size => size !== null);
-      const smallest = knownSizes.length ? Math.min(...knownSizes) : null;
-      const sizeText = smallest
-        ? `${(smallest / 1024 / 1024).toFixed(1)} مگابایت`
-        : "بیش از ۵۰ مگابایت";
+
+      const knownSizes = [size720, size480].filter(x => x !== null);
+      const biggest = knownSizes.length ? Math.max(...knownSizes) : null;
+
+      const sizeText = biggest
+        ? `${(biggest / 1024 / 1024).toFixed(1)} مگابایت`
+        : "بیش از ۵۰ مگابایت یا نامشخص";
+
       await send(
         env,
         chatId,
-        `⚠️ حجم تمام کیفیت‌های موجود بیشتر از حد مجاز است.
+        `⚠️ حجم ویدئو در کیفیت‌های موجود مناسب ارسال نیست.
 
-کمترین حجم گزارش‌شده: ${sizeText}
+حجم گزارش‌شده: ${sizeText}
 
-سهمیه شما کسر نشد.`,
+هیچ فایلی آپلود نشد و سهمیه شما کسر نشد.`,
         messageId,
         MAIN_MENU
       );
+
       return;
     }
 
     let downloaded = null;
-    let selectedFormat = eligibleCandidates[0].format;
+    let selectedFormat = selected;
 
-    // Try each eligible quality from highest to lowest. If the actual file
-    // exceeds the limit, fall back to the next available quality.
-    const formatsToTry = eligibleCandidates.map(item => item.format);
+    // Try 720p first. If actual file size is too large,
+    // try 480p without uploading the oversized file.
+    const formatsToTry = selected === "720p" && f480
+      ? ["720p", "480p"]
+      : [selected];
 
     for (const format of formatsToTry) {
       const formatInfo = findYouTubeFormat(formats, format);
@@ -907,7 +888,7 @@ async function processYouTube(env, chatId, url, messageId) {
       await send(
         env,
         chatId,
-        "⚠️ فایل در هیچ‌یک از کیفیت‌های مجاز قابل دریافت نبود یا حجم آن بیشتر از ۵۰ مگابایت بود.\nهیچ فایلی آپلود نشد و سهمیه شما کسر نشد.",
+        "⚠️ حجم فایل در کیفیت‌های ۷۲۰ و ۴۸۰ بیشتر از ۵۰ مگابایت است یا فایل قابل دریافت نیست.\nهیچ فایلی آپلود نشد و سهمیه شما کسر نشد.",
         messageId,
         MAIN_MENU
       );
@@ -1306,11 +1287,9 @@ export default {
           });
         }
 
-        // This is a long-running download workflow. Cloudflare waitUntil() only
-        // grants up to 30 seconds after the webhook response; it can silently
-        // terminate a YouTube job while it is waiting on FastSaver or upload.
-        // Keep the HTTP invocation alive until processing and its reply finish.
         try {
+          // Keep the webhook invocation alive while processing. waitUntil()
+          // is limited to 30 seconds after the response has been returned.
           await handleMessage(env, message);
         } catch (error) {
           console.log("HANDLE_ERROR", error?.stack || String(error));
