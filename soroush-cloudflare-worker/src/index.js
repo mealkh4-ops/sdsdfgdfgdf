@@ -625,60 +625,66 @@ ${String(error.message || error).slice(0, 500)}
 // YouTube API
 // --------------------------------------------------
 
-async function fastSaverYouTubeInfo(env, url) {
-  const endpoint =
-    `https://api.fastsaver.io/v1/youtube/info?url=${encodeURIComponent(url)}`;
-
-  const response = await fetch(endpoint, {
-    headers: {
-      "X-Api-Key": env.FASTSAVER_API_KEY
-    },
-    signal: timeoutSignal(90000)
-  });
-
-  const body = await response.json().catch(() => ({}));
-
-  if (!response.ok || !body.ok) {
-    throw new Error(
-      body.detail ||
-      body.error ||
-      body.message ||
-      `FastSaver info HTTP ${response.status}`
-    );
+async function fastSaverJson(response, label) {
+  const raw = await response.text();
+  let body;
+  try {
+    body = raw ? JSON.parse(raw) : {};
+  } catch {
+    throw new Error(`${label}: پاسخ FastSaver JSON معتبر نیست (HTTP ${response.status}).`);
   }
 
+  // FastSaver documents an { ok, detail } envelope. Do not treat HTTP 200
+  // with ok:false as a successful response.
+  if (!response.ok || body.ok !== true) {
+    const detail = body.detail || body.error || body.message || `HTTP ${response.status}`;
+    throw new Error(`${label}: ${String(detail).slice(0, 350)}`);
+  }
   return body;
 }
 
+async function fastSaverYouTubeInfo(env, url) {
+  if (!env.FASTSAVER_API_KEY) throw new Error("کلید FASTSAVER_API_KEY تنظیم نشده است.");
+  const endpoint = `https://api.fastsaver.io/v1/youtube/info?url=${encodeURIComponent(url)}`;
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: "GET",
+      headers: { "X-Api-Key": env.FASTSAVER_API_KEY, "Accept": "application/json" },
+      // A bounded timeout ensures the user receives a useful error instead of
+      // an indefinitely pending progress message.
+      signal: AbortSignal.timeout(25000)
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error("مهلت پاسخ FastSaver برای بررسی اطلاعات ویدئو تمام شد؛ چند لحظه بعد دوباره تلاش کنید.");
+    }
+    throw new Error(`ارتباط با FastSaver برقرار نشد: ${error?.message || error}`);
+  }
+  return fastSaverJson(response, "خطای دریافت اطلاعات یوتیوب");
+}
+
 async function fastSaverYouTubeDownload(env, url, format) {
-  const response = await fetch(
-    "https://api.fastsaver.io/v1/youtube/download",
-    {
+  let response;
+  try {
+    response = await fetch("https://api.fastsaver.io/v1/youtube/download", {
       method: "POST",
       headers: {
         "X-Api-Key": env.FASTSAVER_API_KEY,
-        "content-type": "application/json"
+        "Content-Type": "application/json",
+        "Accept": "application/json"
       },
-      body: JSON.stringify({
-        url,
-        format
-      }),
-      signal: timeoutSignal(120000)
+      body: JSON.stringify({ url, format }),
+      // FastSaver documents a 30-second ceiling for this endpoint.
+      signal: AbortSignal.timeout(35000)
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error("مهلت آماده‌سازی فایل در FastSaver تمام شد؛ دوباره تلاش کنید.");
     }
-  );
-
-  const body = await response.json().catch(() => ({}));
-
-  if (!response.ok || !body.ok) {
-    throw new Error(
-      body.detail ||
-      body.error ||
-      body.message ||
-      `FastSaver download HTTP ${response.status}`
-    );
+    throw new Error(`ارتباط دانلود با FastSaver ناموفق بود: ${error?.message || error}`);
   }
-
-  return body;
+  return fastSaverJson(response, "خطای دانلود از FastSaver");
 }
 
 // Parse byte sizes, including strings such as "42 MB".
@@ -716,9 +722,10 @@ function parseFileSize(value) {
 }
 
 function findYouTubeFormat(formats, name) {
+  if (!Array.isArray(formats)) return undefined;
   return formats.find(item =>
-    String(item.format || "").toLowerCase() === name &&
-    (item.type === "video" || !item.type)
+    String(item?.format || "").trim().toLowerCase() === name.toLowerCase() &&
+    String(item?.type || "video").toLowerCase() === "video"
   );
 }
 
@@ -795,59 +802,51 @@ async function processYouTube(env, chatId, url, messageId) {
       ? info.formats
       : [];
 
-    const f720 = findYouTubeFormat(formats, "720p");
-    const f480 = findYouTubeFormat(formats, "480p");
+    // Prefer the best available quality that can fit the bot upload limit.
+    // FastSaver may omit 720p/480p entirely, while still offering 360p or lower.
+    const qualityOrder = ["720p", "480p", "360p", "240p", "144p"];
+    const candidates = qualityOrder
+      .map(format => ({ format, info: findYouTubeFormat(formats, format) }))
+      .filter(item => item.info);
 
-    if (!f720 && !f480) {
-      throw new Error(
-        "کیفیت‌های ۷۲۰ و ۴۸۰ برای این ویدئو در دسترس نیستند."
-      );
+    if (!candidates.length) {
+      throw new Error("FastSaver هیچ فرمت ویدئویی قابل دانلودی برنگرداند.");
     }
 
-    const size720 = parseFileSize(f720?.filesize);
-    const size480 = parseFileSize(f480?.filesize);
+    const eligibleCandidates = candidates.filter(({ info: formatInfo }) => {
+      const size = parseFileSize(formatInfo.filesize);
+      return size === null || size <= MAX_VIDEO;
+    });
 
-    let selected = null;
-
-    if (f720 && (size720 === null || size720 <= MAX_VIDEO)) {
-      selected = "720p";
-    } else if (f480 && (size480 === null || size480 <= MAX_VIDEO)) {
-      selected = "480p";
-    }
-
-    if (!selected) {
+    if (!eligibleCandidates.length) {
       await refundOnce();
-
-      const knownSizes = [size720, size480].filter(x => x !== null);
-      const biggest = knownSizes.length ? Math.max(...knownSizes) : null;
-
-      const sizeText = biggest
-        ? `${(biggest / 1024 / 1024).toFixed(1)} مگابایت`
-        : "بیش از ۵۰ مگابایت یا نامشخص";
-
+      const knownSizes = candidates
+        .map(({ info: formatInfo }) => parseFileSize(formatInfo.filesize))
+        .filter(size => size !== null);
+      const smallest = knownSizes.length ? Math.min(...knownSizes) : null;
+      const sizeText = smallest
+        ? `${(smallest / 1024 / 1024).toFixed(1)} مگابایت`
+        : "بیش از ۵۰ مگابایت";
       await send(
         env,
         chatId,
-        `⚠️ حجم ویدئو در کیفیت‌های موجود مناسب ارسال نیست.
+        `⚠️ حجم تمام کیفیت‌های موجود بیشتر از حد مجاز است.
 
-حجم گزارش‌شده: ${sizeText}
+کمترین حجم گزارش‌شده: ${sizeText}
 
-هیچ فایلی آپلود نشد و سهمیه شما کسر نشد.`,
+سهمیه شما کسر نشد.`,
         messageId,
         MAIN_MENU
       );
-
       return;
     }
 
     let downloaded = null;
-    let selectedFormat = selected;
+    let selectedFormat = eligibleCandidates[0].format;
 
-    // Try 720p first. If actual file size is too large,
-    // try 480p without uploading the oversized file.
-    const formatsToTry = selected === "720p" && f480
-      ? ["720p", "480p"]
-      : [selected];
+    // Try each eligible quality from highest to lowest. If the actual file
+    // exceeds the limit, fall back to the next available quality.
+    const formatsToTry = eligibleCandidates.map(item => item.format);
 
     for (const format of formatsToTry) {
       const formatInfo = findYouTubeFormat(formats, format);
@@ -908,7 +907,7 @@ async function processYouTube(env, chatId, url, messageId) {
       await send(
         env,
         chatId,
-        "⚠️ حجم فایل در کیفیت‌های ۷۲۰ و ۴۸۰ بیشتر از ۵۰ مگابایت است یا فایل قابل دریافت نیست.\nهیچ فایلی آپلود نشد و سهمیه شما کسر نشد.",
+        "⚠️ فایل در هیچ‌یک از کیفیت‌های مجاز قابل دریافت نبود یا حجم آن بیشتر از ۵۰ مگابایت بود.\nهیچ فایلی آپلود نشد و سهمیه شما کسر نشد.",
         messageId,
         MAIN_MENU
       );
@@ -1307,35 +1306,29 @@ export default {
           });
         }
 
-        ctx.waitUntil(
-          (async () => {
+        // This is a long-running download workflow. Cloudflare waitUntil() only
+        // grants up to 30 seconds after the webhook response; it can silently
+        // terminate a YouTube job while it is waiting on FastSaver or upload.
+        // Keep the HTTP invocation alive until processing and its reply finish.
+        try {
+          await handleMessage(env, message);
+        } catch (error) {
+          console.log("HANDLE_ERROR", error?.stack || String(error));
+          const chatId = message.chat?.id;
+          if (chatId != null) {
             try {
-              await handleMessage(env, message);
-
-            } catch (error) {
-              console.log("HANDLE_ERROR", String(error));
-
-              const chatId = message.chat?.id;
-
-              if (chatId != null) {
-                try {
-                  await send(
-                    env,
-                    chatId,
-                    "⚠️ خطای داخلی رخ داد. لطفاً دوباره تلاش کنید.",
-                    message.message_id,
-                    MAIN_MENU
-                  );
-                } catch (sendError) {
-                  console.log(
-                    "HANDLE_ERROR_REPLY",
-                    String(sendError)
-                  );
-                }
-              }
+              await send(
+                env,
+                chatId,
+                `⚠️ خطای داخلی رخ داد: ${String(error?.message || error).slice(0, 350)}`,
+                message.message_id,
+                MAIN_MENU
+              );
+            } catch (sendError) {
+              console.log("HANDLE_ERROR_REPLY", String(sendError));
             }
-          })()
-        );
+          }
+        }
       }
 
       return json({ ok: true });
