@@ -788,250 +788,189 @@ function parseFileSize(value) {
 // YouTube processing
 // --------------------------------------------------
 
-async function processYouTube(env, chatId, url, messageId) {
+function getYouTubeVideoId(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.includes("youtu.be")) {
+      return parsed.pathname.split("/").filter(Boolean)[0] || "";
+    }
+    if (parsed.pathname === "/watch") return parsed.searchParams.get("v") || "";
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    return ["shorts", "live", "embed", "v"].includes(parts[0]) ? (parts[1] || "") : "";
+  } catch {
+    return "";
+  }
+}
+
+function youtubeQualityKeyboard(videoId, formats) {
+  const available = [];
+  for (const quality of ["720p", "480p"]) {
+    const format = findYouTubeFormat(formats, quality);
+    const size = parseFileSize(format?.filesize);
+    if (format && (size === null || size <= MAX_VIDEO)) {
+      available.push({
+        text: quality === "720p" ? "🎬 کیفیت 720p" : "📱 کیفیت 480p",
+        callback_data: `yt:${quality.slice(0, 3)}:${videoId}`
+      });
+    }
+  }
+  return available.length
+    ? { inline_keyboard: [available] }
+    : null;
+}
+
+async function prepareYouTube(env, chatId, url, messageId) {
   if (!env.FASTSAVER_API_KEY) {
-    await send(
-      env,
-      chatId,
-      "⚠️ کلید FASTSAVER_API_KEY در تنظیمات Worker ثبت نشده است.",
-      messageId,
-      MAIN_MENU
-    );
+    await send(env, chatId, "⚠️ کلید FASTSAVER_API_KEY در تنظیمات Worker ثبت نشده است.", messageId, MAIN_MENU);
     return;
   }
 
-  if (!(await consumeQuota(env, chatId))) {
-    await send(
-      env,
-      chatId,
-      `⛔ سهمیه دانلود امروز شما تمام شده است.
-
-🔋 محدودیت روزانه: ${FREE_LIMIT} دانلود
-🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.`,
-      messageId,
-      MAIN_MENU
-    );
+  if ((await quotaUsed(env, chatId)) >= FREE_LIMIT) {
+    await send(env, chatId, `⛔ سهمیه دانلود امروز شما تمام شده است.\n\n🔋 محدودیت روزانه: ${FREE_LIMIT} دانلود\n🕛 سهمیه در ساعت ۰۰:۰۰ به وقت تهران شارژ می‌شود.`, messageId, MAIN_MENU);
     return;
   }
 
   let progressId = null;
-  let quotaRefunded = false;
-
-  async function refundOnce() {
-    if (quotaRefunded) return;
-    quotaRefunded = true;
-    await refundQuota(env, chatId);
-  }
-
   try {
-    const progress = await send(
-      env,
-      chatId,
-      "🔎 در حال بررسی مدت و حجم ویدئو...",
-      messageId
-    );
-
+    const progress = await send(env, chatId, "🔎 در حال بررسی مدت و کیفیت‌های ویدئو...", messageId);
     progressId = progress?.result?.message_id || null;
 
     const info = await fastSaverYouTubeInfo(env, url);
-
-    if (info.is_post) {
-      throw new Error(
-        "این لینک پست انجمن یوتیوب است؛ فعلاً فقط ویدئوهای معمولی پشتیبانی می‌شوند."
-      );
-    }
+    if (info.is_post) throw new Error("این لینک پست انجمن یوتیوب است؛ فعلاً فقط ویدئوهای معمولی پشتیبانی می‌شوند.");
 
     const duration = Number(info.duration);
+    if (!Number.isFinite(duration) || duration < 0) throw new Error("مدت‌زمان ویدئو از FastSaver دریافت نشد.");
+    if (duration > MAX_YOUTUBE_DURATION) throw new Error("⛔ مدت ویدئو بیشتر از ۲۰ دقیقه است؛ دانلود انجام نمی‌شود.");
 
-    if (!Number.isFinite(duration) || duration < 0) {
-      throw new Error("مدت‌زمان ویدئو از FastSaver دریافت نشد.");
+    const formats = Array.isArray(info.formats) ? info.formats : [];
+    const videoId = getYouTubeVideoId(url);
+    const keyboard = youtubeQualityKeyboard(videoId, formats);
+
+    if (!videoId || !keyboard) {
+      throw new Error("هیچ‌یک از کیفیت‌های ۷۲۰ یا ۴۸۰ با حجم مجاز (حداکثر ۵۰ مگابایت) در دسترس نیست.");
     }
-
-    if (duration > MAX_YOUTUBE_DURATION) {
-      throw new Error(
-        "⛔ مدت ویدئو بیشتر از ۲۰ دقیقه است؛ دانلود انجام نمی‌شود."
-      );
-    }
-
-    const formats = Array.isArray(info.formats)
-      ? info.formats
-      : [];
 
     const f720 = findYouTubeFormat(formats, "720p");
     const f480 = findYouTubeFormat(formats, "480p");
+    const sizeText = format => {
+      const size = parseFileSize(format?.filesize);
+      return size === null ? "حجم نامشخص" : `${(size / 1024 / 1024).toFixed(1)} مگابایت`;
+    };
 
-    if (!f720 && !f480) {
-      throw new Error(
-        "کیفیت‌های ۷۲۰ و ۴۸۰ برای این ویدئو در دسترس نیستند."
-      );
+    await send(
+      env,
+      chatId,
+      `🎬 ${String(info.title || "ویدئوی یوتیوب").slice(0, 250)}\n\nمدت: ${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, "0")}\n\nکیفیت موردنظر را انتخاب کنید:\n${f720 && keyboard.inline_keyboard[0].some(b => b.callback_data.startsWith("yt:720:")) ? `720p: ${sizeText(f720)}` : "720p: در دسترس نیست"}\n${f480 && keyboard.inline_keyboard[0].some(b => b.callback_data.startsWith("yt:480:")) ? `480p: ${sizeText(f480)}` : "480p: در دسترس نیست"}`,
+      messageId,
+      keyboard
+    );
+  } catch (error) {
+    console.log("YOUTUBE_INFO_ERROR", String(error));
+    await send(env, chatId, `⚠️ بررسی ویدئو ناموفق بود.\n\n${String(error.message || error).slice(0, 450)}`, messageId, MAIN_MENU);
+  } finally {
+    if (progressId) {
+      try { await deleteMessage(env, chatId, progressId); }
+      catch (error) { console.log("DELETE_PROGRESS_ERROR", String(error)); }
+    }
+  }
+}
+
+async function processSelectedYouTube(env, chatId, url, quality, messageId) {
+  if (!env.FASTSAVER_API_KEY) {
+    await send(env, chatId, "⚠️ کلید FASTSAVER_API_KEY تنظیم نشده است.", messageId, MAIN_MENU);
+    return;
+  }
+
+  if (!(await consumeQuota(env, chatId))) {
+    await send(env, chatId, `⛔ سهمیه دانلود امروز شما تمام شده است.\n\n🔋 محدودیت روزانه: ${FREE_LIMIT} دانلود`, messageId, MAIN_MENU);
+    return;
+  }
+
+  let quotaRefunded = false;
+  let progressId = null;
+  const refundOnce = async () => {
+    if (quotaRefunded) return;
+    quotaRefunded = true;
+    await refundQuota(env, chatId);
+  };
+
+  try {
+    const progress = await send(env, chatId, `📥 در حال آماده‌سازی ویدئو با کیفیت ${quality}...`, messageId);
+    progressId = progress?.result?.message_id || null;
+
+    const info = await fastSaverYouTubeInfo(env, url);
+    if (info.is_post) throw new Error("این لینک پست انجمن یوتیوب است و پشتیبانی نمی‌شود.");
+
+    const duration = Number(info.duration);
+    if (!Number.isFinite(duration) || duration < 0 || duration > MAX_YOUTUBE_DURATION) {
+      throw new Error("مدت ویدئو معتبر نیست یا بیشتر از ۲۰ دقیقه است.");
     }
 
-    const size720 = parseFileSize(f720?.filesize);
-    const size480 = parseFileSize(f480?.filesize);
+    const formats = Array.isArray(info.formats) ? info.formats : [];
+    const formatInfo = findYouTubeFormat(formats, quality);
+    if (!formatInfo) throw new Error(`کیفیت ${quality} دیگر در دسترس نیست.`);
 
-    let selected = null;
-
-    if (f720 && (size720 === null || size720 <= MAX_VIDEO)) {
-      selected = "720p";
-    } else if (f480 && (size480 === null || size480 <= MAX_VIDEO)) {
-      selected = "480p";
+    const knownSize = parseFileSize(formatInfo.filesize);
+    if (knownSize !== null && knownSize > MAX_VIDEO) {
+      throw new Error(`حجم کیفیت ${quality} بیشتر از ۵۰ مگابایت است.`);
     }
 
-    if (!selected) {
-      await refundOnce();
+    const result = await fastSaverYouTubeDownload(env, url, quality);
+    const actualDuration = Number(result.duration || duration);
+    if (actualDuration > MAX_YOUTUBE_DURATION) throw new Error("مدت ویدئو بیشتر از ۲۰ دقیقه است.");
+    if (!result.download_url) throw new Error("FastSaver لینک مستقیم فایل را برنگرداند.");
 
-      const knownSizes = [size720, size480].filter(x => x !== null);
-      const biggest = knownSizes.length ? Math.max(...knownSizes) : null;
-
-      const sizeText = biggest
-        ? `${(biggest / 1024 / 1024).toFixed(1)} مگابایت`
-        : "بیش از ۵۰ مگابایت یا نامشخص";
-
-      await send(
-        env,
-        chatId,
-        `⚠️ حجم ویدئو در کیفیت‌های موجود مناسب ارسال نیست.
-
-حجم گزارش‌شده: ${sizeText}
-
-هیچ فایلی آپلود نشد و سهمیه شما کسر نشد.`,
-        messageId,
-        MAIN_MENU
-      );
-
-      return;
-    }
-
-    let downloaded = null;
-    let selectedFormat = selected;
-
-    // Try 720p first. If actual file size is too large,
-    // try 480p without uploading the oversized file.
-    const formatsToTry = selected === "720p" && f480
-      ? ["720p", "480p"]
-      : [selected];
-
-    for (const format of formatsToTry) {
-      const formatInfo = findYouTubeFormat(formats, format);
-      const knownSize = parseFileSize(formatInfo?.filesize);
-
-      if (knownSize !== null && knownSize > MAX_VIDEO) {
-        continue;
-      }
-
-      const result = await fastSaverYouTubeDownload(
-        env,
-        url,
-        format
-      );
-
-      const actualDuration = Number(result.duration || duration);
-
-      if (actualDuration > MAX_YOUTUBE_DURATION) {
-        throw new Error(
-          "⛔ مدت ویدئو بیشتر از ۲۰ دقیقه است؛ ارسال انجام نمی‌شود."
-        );
-      }
-
-      if (!result.download_url) {
-        throw new Error(
-          "FastSaver لینک مستقیم فایل را برنگرداند."
-        );
-      }
-
-      const media = await downloadMedia(
-        result.download_url,
-        MAX_VIDEO,
-        "ویدئو"
-      ).catch(error => {
-        if (/بیشتر از حد مجاز/.test(error.message)) {
-          return null;
-        }
-        throw error;
-      });
-
-      if (!media) {
-        continue;
-      }
-
-      downloaded = {
-        bytes: media.bytes,
-        contentType: media.contentType,
-        filename: result.filename || info.title || "video.mp4"
-      };
-
-      selectedFormat = format;
-      break;
-    }
-
-    if (!downloaded) {
-      await refundOnce();
-
-      await send(
-        env,
-        chatId,
-        "⚠️ حجم فایل در کیفیت‌های ۷۲۰ و ۴۸۰ بیشتر از ۵۰ مگابایت است یا فایل قابل دریافت نیست.\nهیچ فایلی آپلود نشد و سهمیه شما کسر نشد.",
-        messageId,
-        MAIN_MENU
-      );
-
-      return;
-    }
-
+    const media = await downloadMedia(result.download_url, MAX_VIDEO, "ویدئو");
     await uploadMedia(
       env,
       chatId,
-      downloaded.bytes,
-      {
-        type: "video",
-        caption: String(
-          info.title || downloaded.filename || `ویدئوی یوتیوب (${selectedFormat})`
-        ).slice(0, 900)
-      },
+      media.bytes,
+      { type: "video", caption: String(info.title || result.filename || `ویدئوی یوتیوب (${quality})`).slice(0, 900) },
       messageId,
-      downloaded.contentType
+      media.contentType
     );
 
     logActivity(chatId, url);
-
-    await send(
-      env,
-      chatId,
-      `✅ ویدئو با کیفیت ${selectedFormat} ارسال شد.
-
-🔋 سهمیه باقی‌مانده امروز: ${await remaining(env, chatId)} از ${FREE_LIMIT}`,
-      messageId,
-      MAIN_MENU
-    );
-
+    await send(env, chatId, `✅ ویدئو با کیفیت ${quality} ارسال شد.\n\n🔋 سهمیه باقی‌مانده امروز: ${await remaining(env, chatId)} از ${FREE_LIMIT}`, messageId, MAIN_MENU);
   } catch (error) {
     await refundOnce();
-
     console.log("YOUTUBE_ERROR", String(error));
-
-    const message = String(error.message || error);
-
-    await send(
-      env,
-      chatId,
-      `⚠️ دریافت یا ارسال ویدئو ناموفق بود.
-
-${message.slice(0, 500)}
-
-سهمیه دانلود شما کسر نشد.`,
-      messageId,
-      MAIN_MENU
-    );
-
+    await send(env, chatId, `⚠️ دریافت یا ارسال ویدئو ناموفق بود.\n\n${String(error.message || error).slice(0, 450)}\n\nسهمیه دانلود شما کسر نشد.`, messageId, MAIN_MENU);
   } finally {
     if (progressId) {
-      try {
-        await deleteMessage(env, chatId, progressId);
-      } catch (error) {
-        console.log("DELETE_PROGRESS_ERROR", String(error));
-      }
+      try { await deleteMessage(env, chatId, progressId); }
+      catch (error) { console.log("DELETE_PROGRESS_ERROR", String(error)); }
     }
   }
+}
+
+async function handleYouTubeCallback(env, callback) {
+  const data = String(callback.data || "");
+  const match = data.match(/^yt:(720|480):([\w-]{6,})$/);
+  const chatId = callback.message?.chat?.id;
+  const messageId = callback.message?.message_id;
+
+  if (!match || chatId == null || messageId == null) {
+    await splus(env, "answerCallbackQuery", { callback_query_id: callback.id, text: "درخواست نامعتبر است." });
+    return;
+  }
+
+  const quality = `${match[1]}p`;
+  const url = `https://www.youtube.com/watch?v=${match[2]}`;
+
+  await splus(env, "answerCallbackQuery", {
+    callback_query_id: callback.id,
+    text: `کیفیت ${quality} انتخاب شد.`
+  });
+
+  // Remove the inline choices after the user has selected one.
+  await splus(env, "editMessageReplyMarkup", {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: { inline_keyboard: [] }
+  }).catch(() => {});
+
+  await processSelectedYouTube(env, chatId, url, quality, messageId);
 }
 
 // --------------------------------------------------
@@ -1208,7 +1147,7 @@ async function handleMessage(env, message) {
   const youtubeUrl = extractYouTubeUrl(value);
 
   if (youtubeUrl) {
-    await processYouTube(env, chatId, youtubeUrl, messageId);
+    await prepareYouTube(env, chatId, youtubeUrl, messageId);
     return;
   }
 
@@ -1357,6 +1296,22 @@ export default {
         update = await request.json();
       } catch {
         return text("Invalid JSON", 400);
+      }
+
+      const callback = update.callback_query;
+      if (callback) {
+        try {
+          await handleYouTubeCallback(env, callback);
+        } catch (error) {
+          console.log("CALLBACK_ERROR", error?.stack || String(error));
+          const chatId = callback.message?.chat?.id;
+          const messageId = callback.message?.message_id;
+          if (chatId != null) {
+            try { await send(env, chatId, `⚠️ خطای داخلی: ${String(error?.message || error).slice(0, 300)}`, messageId, MAIN_MENU); }
+            catch (sendError) { console.log("CALLBACK_REPLY_ERROR", String(sendError)); }
+          }
+        }
+        return json({ ok: true });
       }
 
       const message = update.message || update.edited_message;
