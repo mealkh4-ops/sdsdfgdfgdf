@@ -51,29 +51,46 @@ async function sendPhoto(env, chatId, bytes, filename) {
   return data.result;
 }
 
-async function processImage(baseBytes, watermarkBytes, withFilter) {
+async function processImage(baseBytes, watermarkBytes, mode) {
   const base = await Jimp.read(baseBytes);
   const watermark = await Jimp.read(watermarkBytes);
 
-  if (withFilter) {
+  if (mode === "wm_filter") {
     base.contrast(0.10);
     base.color([{ apply: "saturate", params: [16] }]);
     base.brightness(0.10);
   }
 
-  const targetWidth = Math.max(1, Math.round(base.bitmap.width * 0.12));
-  watermark.resize({ w: targetWidth });
-  const x = Math.floor((base.bitmap.width - watermark.bitmap.width) / 2);
-  const y = Math.max(0, base.bitmap.height - watermark.bitmap.height - Math.floor(base.bitmap.height * 0.03));
-  base.composite(watermark, x, y);
+  if (mode === "wm_fit") {
+    // Fit the complete logo inside the photo, preserving its aspect ratio.
+    // The logo is not cropped or stretched and is composited at full opacity.
+    const scale = Math.min(
+      base.bitmap.width / watermark.bitmap.width,
+      base.bitmap.height / watermark.bitmap.height
+    );
+    const fitWidth = Math.max(1, Math.round(watermark.bitmap.width * scale));
+    const fitHeight = Math.max(1, Math.round(watermark.bitmap.height * scale));
+    watermark.resize({ w: fitWidth, h: fitHeight });
+    const x = Math.floor((base.bitmap.width - watermark.bitmap.width) / 2);
+    const y = Math.floor((base.bitmap.height - watermark.bitmap.height) / 2);
+    base.composite(watermark, x, y, { mode: Jimp.BLEND_SOURCE_OVER, opacitySource: 1 });
+  } else {
+    const targetWidth = Math.max(1, Math.round(base.bitmap.width * 0.12));
+    watermark.resize({ w: targetWidth });
+    const x = Math.floor((base.bitmap.width - watermark.bitmap.width) / 2);
+    const y = Math.max(0, base.bitmap.height - watermark.bitmap.height - Math.floor(base.bitmap.height * 0.03));
+    base.composite(watermark, x, y);
+  }
+
   return base.getBuffer("image/jpeg", { quality: 92 });
 }
 
 const MENU_TEXT =
-  "لطفاً حالت پردازش را انتخاب کنید:\n\n" +
-  "1️⃣ فقط واترمارک (بدون تغییر رنگ و نور)\n" +
-  "2️⃣ واترمارک + فیلتر (کنتراست +۱۰٪، اشباع +۱۵٪، روشنایی +۱۰٪)\n\n" +
-  "عدد ۱ یا ۲ را بفرستید.";
+  "لطفاً حالت پردازش را انتخاب کنید:\\n\\n" +
+  "1️⃣ فقط واترمارک (بدون تغییر رنگ و نور)\\n" +
+  "2️⃣ واترمارک + فیلتر (کنتراست +۱۰٪، اشباع +۱۵٪، روشنایی +۱۰٪)\\n" +
+  "3️⃣ واترمارک تمام‌تصویر (لوگو کامل و Fit، شفافیت ۱۰۰٪)\\n\\n" +
+  "عدد ۱، ۲ یا ۳ را بفرستید.";
 
 function extractFileId(message) {
   if (Array.isArray(message.photo) && message.photo.length) {
@@ -91,7 +108,7 @@ async function processAndSend(env, chatId, session) {
     for (const fileId of session.photos) {
       try {
         const original = await getFileBytes(env, fileId);
-        const output = await processImage(original, watermarkBytes, session.mode === "wm_filter");
+        const output = await processImage(original, watermarkBytes, session.mode);
         await sendPhoto(env, chatId, output, `watermarked-${sent + 1}.jpg`);
         sent++;
       } catch (error) {
@@ -130,13 +147,17 @@ async function handleMessage(env, message, ctx) {
     if (text === "1" || text === "۱") {
       session.mode = "wm_only";
       session.step = "collecting";
-      await sendMessage(env, chatId, "✅ حالت فقط واترمارک انتخاب شد.\n\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
+      await sendMessage(env, chatId, "✅ حالت فقط واترمارک انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
     } else if (text === "2" || text === "۲") {
       session.mode = "wm_filter";
       session.step = "collecting";
-      await sendMessage(env, chatId, "✅ حالت واترمارک + فیلتر انتخاب شد.\n\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
+      await sendMessage(env, chatId, "✅ حالت واترمارک + فیلتر انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
+    } else if (text === "3" || text === "۳") {
+      session.mode = "wm_fit";
+      session.step = "collecting";
+      await sendMessage(env, chatId, "✅ حالت واترمارک تمام‌تصویر انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
     } else {
-      await sendMessage(env, chatId, "⚠️ فقط عدد ۱ یا ۲ را بفرستید.\n\n" + MENU_TEXT);
+      await sendMessage(env, chatId, "⚠️ فقط عدد ۱، ۲ یا ۳ را بفرستید.\\n\\n" + MENU_TEXT);
     }
     return;
   }
