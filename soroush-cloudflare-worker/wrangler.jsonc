@@ -2,7 +2,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "soroush-watermark-bot",
-  "main": "soroush-cloudflare-worker/src/index.js",
+  "main": "src/index.js",
   "compatibility_date": "2026-12-22",
   "compatibility_flags": ["nodejs_compat"]
 }
