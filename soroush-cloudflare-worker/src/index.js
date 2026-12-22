@@ -16,36 +16,39 @@ function apiBase(env) {
   return `https://api.splus.ir/bot${env.SOROUSH_BOT_TOKEN}`;
 }
 
-async function api(env, method, payload) {
+async function api(env, method, payload, signal) {
   const response = await fetch(`${apiBase(env)}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   const data = await response.json();
   if (!response.ok || data.ok === false) throw new Error(`${method}: ${JSON.stringify(data)}`);
   return data.result;
 }
 
-async function sendMessage(env, chatId, text) {
-  return api(env, "sendMessage", { chat_id: chatId, text });
+async function sendMessage(env, chatId, text, replyToMessageId, signal) {
+  const payload = { chat_id: chatId, text };
+  if (replyToMessageId != null) payload.reply_to_message_id = replyToMessageId;
+  return api(env, "sendMessage", payload, signal);
 }
 
-async function getFileBytes(env, fileId) {
-  const file = await api(env, "getFile", { file_id: fileId });
+async function getFileBytes(env, fileId, signal) {
+  const file = await api(env, "getFile", { file_id: fileId }, signal);
   if (!file?.file_path) throw new Error("پاسخ getFile فاقد file_path است.");
-  const response = await fetch(`https://api.splus.ir/file/bot${env.SOROUSH_BOT_TOKEN}/${file.file_path}`);
+  const response = await fetch(`https://api.splus.ir/file/bot${env.SOROUSH_BOT_TOKEN}/${file.file_path}`, signal ? { signal } : {});
   if (!response.ok) throw new Error(`دانلود فایل ناموفق بود: HTTP ${response.status}`);
   const bytes = await response.arrayBuffer();
   if (bytes.byteLength > MAX_FILE_BYTES) throw new Error("حجم هر تصویر باید حداکثر ۱۰ مگابایت باشد.");
   return bytes;
 }
 
-async function sendPhoto(env, chatId, bytes, filename) {
+async function sendPhoto(env, chatId, bytes, filename, signal) {
   const form = new FormData();
   form.set("chat_id", String(chatId));
   form.set("photo", new Blob([bytes], { type: "image/jpeg" }), filename);
-  const response = await fetch(`${apiBase(env)}/sendPhoto`, { method: "POST", body: form });
+  const response = await fetch(`${apiBase(env)}/sendPhoto`, { method: "POST", body: form, ...(signal ? { signal } : {}) });
   const data = await response.json();
   if (!response.ok || data.ok === false) throw new Error(`sendPhoto: ${JSON.stringify(data)}`);
   return data.result;
@@ -101,29 +104,82 @@ function extractFileId(message) {
   return null;
 }
 
+function isCancelled(chatId, session) {
+  return session.cancelled || sessions.get(chatId) !== session || session.controller?.signal.aborted;
+}
+
 async function processAndSend(env, chatId, session) {
+  const signal = session.controller.signal;
+  const ensureActive = () => {
+    if (isCancelled(chatId, session)) {
+      const error = new Error("PROCESS_CANCELLED");
+      error.cancelled = true;
+      throw error;
+    }
+  };
+
   try {
-    await sendMessage(env, chatId, `⏳ پردازش ${session.photos.length} تصویر شروع شد...`);
-    const watermarkBytes = await getFileBytes(env, session.watermark);
+    ensureActive();
+    await sendMessage(env, chatId, `⏳ پردازش ${session.photos.length} تصویر شروع شد...`, session.watermarkMessageId, signal);
+    ensureActive();
+
+    const watermarkBytes = await getFileBytes(env, session.watermark, signal);
+    ensureActive();
+
     let sent = 0;
-    for (const fileId of session.photos) {
+    let failed = 0;
+    for (let i = 0; i < session.photos.length; i++) {
+      ensureActive();
+      const photo = session.photos[i];
       try {
-        const original = await getFileBytes(env, fileId);
+        const original = await getFileBytes(env, photo.fileId, signal);
+        ensureActive();
         const output = await processImage(original, watermarkBytes, session.mode);
-        await sendPhoto(env, chatId, output, `watermarked-${sent + 1}.jpg`);
+        ensureActive();
+        await sendPhoto(env, chatId, output, `watermarked-${i + 1}.jpg`, signal);
         sent++;
       } catch (error) {
+        if (isCancelled(chatId, session) || error?.name === "AbortError" || error?.cancelled) throw error;
+        failed++;
         console.error("IMAGE_PROCESS_ERROR", error);
+        // Report each failed image as a reply to the user's original image message.
+        try {
+          await sendMessage(
+            env,
+            chatId,
+            `❌ پردازش این تصویر انجام نشد.\nعلت: ${String(error?.message || "خطای نامشخص").slice(0, 250)}`,
+            photo.messageId,
+            signal
+          );
+        } catch (notifyError) {
+          if (isCancelled(chatId, session)) throw notifyError;
+          console.error("IMAGE_ERROR_NOTIFY_FAILED", notifyError);
+        }
       }
     }
-    await sendMessage(env, chatId, sent
-      ? `✅ پردازش تمام شد؛ ${sent} تصویر ارسال شد.`
-      : "❌ هیچ تصویری پردازش و ارسال نشد. لطفاً فرمت و حجم فایل‌ها را بررسی کنید.");
+
+    ensureActive();
+    const summary = `✅ پردازش تمام شد.\nموفق: ${sent} تصویر\nناموفق: ${failed} تصویر`;
+    await sendMessage(env, chatId, summary, session.watermarkMessageId, signal);
   } catch (error) {
+    if (isCancelled(chatId, session) || error?.name === "AbortError" || error?.cancelled) {
+      console.log("PROCESS_CANCELLED", chatId);
+      return;
+    }
     console.error("PROCESS_BATCH_ERROR", error);
-    await sendMessage(env, chatId, "❌ هنگام پردازش خطایی رخ داد. لطفاً دوباره تلاش کنید.");
+    try {
+      await sendMessage(
+        env,
+        chatId,
+        `❌ این پردازش انجام نشد.\nعلت: ${String(error?.message || "خطای نامشخص").slice(0, 300)}\nلطفاً دوباره تلاش کنید.`,
+        session.watermarkMessageId
+      );
+    } catch (notifyError) {
+      console.error("PROCESS_ERROR_NOTIFY_FAILED", notifyError);
+    }
   } finally {
-    sessions.delete(chatId);
+    // An older cancelled job must never delete a newer /start session.
+    if (sessions.get(chatId) === session) sessions.delete(chatId);
   }
 }
 
@@ -133,8 +189,16 @@ async function handleMessage(env, message, ctx) {
   const text = (message.text || "").trim();
 
   if (text === "/start") {
-    sessions.set(chatId, { photos: [], watermark: null, step: "choose_mode", mode: null });
-    await sendMessage(env, chatId, "سلام! 👋\n\n" + MENU_TEXT);
+    const previous = sessions.get(chatId);
+    if (previous) {
+      previous.cancelled = true;
+      previous.controller?.abort();
+    }
+    sessions.set(chatId, {
+      photos: [], watermark: null, step: "choose_mode", mode: null,
+      cancelled: false, controller: null,
+    });
+    await sendMessage(env, chatId, "🛑 پردازش قبلی لغو شد و همه مراحل از نو شروع شدند.\n\nسلام! 👋\n\n" + MENU_TEXT);
     return;
   }
 
@@ -183,7 +247,10 @@ async function handleMessage(env, message, ctx) {
       return;
     }
     session.watermark = message.document.file_id;
+    session.watermarkMessageId = message.message_id;
     session.step = "processing";
+    session.cancelled = false;
+    session.controller = new AbortController();
     ctx.waitUntil(processAndSend(env, chatId, session));
     return;
   }
@@ -199,7 +266,7 @@ async function handleMessage(env, message, ctx) {
         await sendMessage(env, chatId, `حداکثر ${MAX_PHOTOS} تصویر در هر نوبت مجاز است.`);
         return;
       }
-      session.photos.push(fileId);
+      session.photos.push({ fileId, messageId: message.message_id });
       await sendMessage(env, chatId, `دریافت شد (${session.photos.length} تصویر)`);
       return;
     }
@@ -230,7 +297,19 @@ export default {
       return json({ ok: true });
     } catch (error) {
       console.error("WEBHOOK_ERROR", error);
-      return json({ ok: false }, 200);
+      if (update.message?.chat?.id) {
+        try {
+          await sendMessage(
+            env,
+            update.message.chat.id,
+            `❌ درخواست انجام نشد.\nعلت: ${String(error?.message || "خطای نامشخص").slice(0, 300)}`,
+            update.message.message_id
+          );
+        } catch (notifyError) {
+          console.error("WEBHOOK_ERROR_NOTIFY_FAILED", notifyError);
+        }
+      }
+      return json({ ok: true });
     }
   },
 };
