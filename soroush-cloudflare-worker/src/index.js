@@ -62,17 +62,18 @@ async function processImage(baseBytes, watermarkBytes, mode) {
   }
 
   if (mode === "wm_fit") {
-    // Fit the complete logo inside the photo, preserving its aspect ratio.
-    // The logo is not cropped or stretched and is composited at full opacity.
-    const scale = Math.min(
+    // Option 3: scale the whole watermark to the largest size that fits
+    // inside the photo. Keep its aspect ratio, never crop/stretch it, center it,
+    // and apply no additional transparency (100% source opacity).
+    const fitScale = Math.min(
       base.bitmap.width / watermark.bitmap.width,
       base.bitmap.height / watermark.bitmap.height
     );
-    const fitWidth = Math.max(1, Math.round(watermark.bitmap.width * scale));
-    const fitHeight = Math.max(1, Math.round(watermark.bitmap.height * scale));
+    const fitWidth = Math.max(1, Math.round(watermark.bitmap.width * fitScale));
+    const fitHeight = Math.max(1, Math.round(watermark.bitmap.height * fitScale));
     watermark.resize({ w: fitWidth, h: fitHeight });
-    const x = Math.floor((base.bitmap.width - watermark.bitmap.width) / 2);
-    const y = Math.floor((base.bitmap.height - watermark.bitmap.height) / 2);
+    const x = Math.round((base.bitmap.width - watermark.bitmap.width) / 2);
+    const y = Math.round((base.bitmap.height - watermark.bitmap.height) / 2);
     base.composite(watermark, x, y, { mode: Jimp.BLEND_SOURCE_OVER, opacitySource: 1 });
   } else {
     const targetWidth = Math.max(1, Math.round(base.bitmap.width * 0.12));
@@ -144,15 +145,17 @@ async function handleMessage(env, message, ctx) {
   }
 
   if (session.step === "choose_mode") {
-    if (text === "1" || text === "۱") {
+    // Accept plain digits as well as keycap emoji such as 3️⃣.
+    const choice = text.replace(/[\uFE0E\uFE0F\u20E3]/g, "").trim();
+    if (choice === "1" || choice === "۱") {
       session.mode = "wm_only";
       session.step = "collecting";
       await sendMessage(env, chatId, "✅ حالت فقط واترمارک انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
-    } else if (text === "2" || text === "۲") {
+    } else if (choice === "2" || choice === "۲") {
       session.mode = "wm_filter";
       session.step = "collecting";
       await sendMessage(env, chatId, "✅ حالت واترمارک + فیلتر انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
-    } else if (text === "3" || text === "۳") {
+    } else if (choice === "3" || choice === "۳") {
       session.mode = "wm_fit";
       session.step = "collecting";
       await sendMessage(env, chatId, "✅ حالت واترمارک تمام‌تصویر انتخاب شد.\\n\\n📸 تصاویر را ارسال کنید. پس از اتمام، ✅ را بفرستید.");
