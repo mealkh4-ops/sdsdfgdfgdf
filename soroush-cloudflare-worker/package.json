@@ -1,11 +1,9 @@
 {
-  "name": "soroush-cloudflare-worker",
+  "name": "soroush-watermark-worker",
+  "version": "1.0.0",
   "private": true,
-  "scripts": {
-    "deploy": "wrangler deploy",
-    "dev": "wrangler dev"
-  },
-  "devDependencies": {
-    "wrangler": "^4.0.0"
-  }
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "dependencies": { "jimp": "^1.6.0" },
+  "devDependencies": { "wrangler": "^4.0.0" }
 }
